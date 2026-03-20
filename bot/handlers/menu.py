@@ -3493,11 +3493,27 @@ async def scan_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             pnl_emoji = "📈" if t.pnl_total >= 0 else "📉"
             eff = f"{t.pnl_volume_ratio:.1f}%" if t.volume > 0 else "N/A"
 
+            # Show real PNL data if profile was scraped, otherwise "N/A"
+            if t.has_profile_data:
+                pnl_line = (
+                    f"   {pnl_emoji} PNL: {t.pnl_1d:+,.0f}$ (1D) | "
+                    f"{t.pnl_1w:+,.0f}$ (1W) | {t.pnl_1m:+,.0f}$ (1M)\n"
+                )
+            else:
+                pnl_line = (
+                    f"   {pnl_emoji} PNL: N/A (1D) | "
+                    f"N/A (1W) | {t.pnl_1m:+,.0f}$ (1M)\n"
+                )
+
+            markets_str = (
+                f"{t.markets_traded} marchés" if t.has_profile_data
+                else "— marchés"
+            )
+
             text += (
                 f"**{i + 1}. {name}**\n"
-                f"   {pnl_emoji} PNL: {t.pnl_1d:+,.0f}$ (1D) | "
-                f"{t.pnl_1w:+,.0f}$ (1W) | {t.pnl_1m:+,.0f}$ (1M)\n"
-                f"   📊 {t.markets_traded} marchés | 💵 {t.volume:,.0f}$ | "
+                f"{pnl_line}"
+                f"   📊 {markets_str} | 💵 {t.volume:,.0f}$ | "
                 f"⚡ Eff: {eff}\n\n"
             )
 

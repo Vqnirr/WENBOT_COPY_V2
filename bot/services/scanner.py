@@ -445,12 +445,10 @@ async def run_scan(
         f"(volume min={filters.volume_min}, max={filters.volume_max})"
     )
 
-    # Step 4: Enrich with profile data for PNL timeframe filters
-    # Only scrape profiles if 1D or 1W PNL filters are enabled
-    # (1M is already approximated from leaderboard data)
-    needs_profile = filters.pnl_1d_positive or filters.pnl_1w_positive
-
-    if needs_profile and pre_filtered:
+    # Step 4: Enrich with profile data (ALWAYS for top results)
+    # Profile scraping fetches PNL 1D/1W/1M, markets_traded, etc.
+    # Always enrich top candidates so users see real PNL data.
+    if pre_filtered:
         # Limit profile scraping to top candidates (sorted by leaderboard PNL)
         candidates = sorted(pre_filtered, key=lambda t: t.pnl_total, reverse=True)
         to_scrape = candidates[:min(len(candidates), filters.max_profiles)]
