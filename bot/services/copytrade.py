@@ -383,40 +383,77 @@ class CopyTradeEngine:
                         await self._notify_error(user, signal, str(e))
                         return
 
-                # C3 FIX: Fee transfer AFTER successful trade execution
+                # ── Fee handling ──
+                # SPEED: Fee transfer is fire-and-forget (doesn't block trade completion).
+                # For tiny fees (< MIN_FEE_USDC), skip entirely — gas costs more than the fee.
+                MIN_FEE_USDC = 0.05  # Below this, gas > fee on Polygon
                 fee_tx_hash = None
+
                 if is_paper:
                     fee_tx_hash = "paper_fee_simulated"
-                elif settings.collect_fees_onchain and settings.fees_wallet:
-                    # Use user's gas priority setting for faster confirmation
+                elif (
+                    settings.collect_fees_onchain
+                    and settings.fees_wallet
+                    and fee_result.fee_amount >= MIN_FEE_USDC
+                ):
+                    # Fire-and-forget: launch fee transfer in background
                     from bot.models.settings import GasMode, GAS_PRIORITY_FEES
                     user_gas_mode = getattr(user_settings, "gas_mode", GasMode.FAST)
                     pf_gwei = GAS_PRIORITY_FEES.get(user_gas_mode, 30)
 
-                    try:
-                        transfer_result = await polygon_client.transfer_usdc(
-                            from_address=pk_addr,
-                            to_address=settings.fees_wallet,
-                            amount_usdc=fee_result.fee_amount,
-                            private_key=pk,
-                            priority_fee_gwei=pf_gwei,
-                        )
-                        if transfer_result.success:
-                            fee_tx_hash = transfer_result.tx_hash
-                            trade.fee_tx_hash = fee_tx_hash
-                        else:
-                            # Trade succeeded but fee failed — log but don't fail the trade
-                            logger.error(
-                                f"[{tg_id}] Fee transfer failed AFTER trade: "
-                                f"{transfer_result.error} — trade still valid"
-                            )
-                    except Exception as e:
-                        logger.error(
-                            f"[{tg_id}] Fee transfer error AFTER trade: {e} "
-                            f"— trade still valid"
-                        )
+                    # Copy values needed by the background task (session will be closed)
+                    _fee_amount = fee_result.fee_amount
+                    _pk = pk  # will be cleared after task creation
+                    _pk_addr = pk_addr
+                    _trade_id = trade.id
+                    _tg_id = tg_id
 
-                # Record fee
+                    async def _collect_fee_background():
+                        """Background fee collection — updates DB when done."""
+                        try:
+                            transfer_result = await polygon_client.transfer_usdc(
+                                from_address=_pk_addr,
+                                to_address=settings.fees_wallet,
+                                amount_usdc=_fee_amount,
+                                private_key=_pk,
+                                priority_fee_gwei=pf_gwei,
+                            )
+                            # Update trade + fee record with tx hash
+                            async with async_session() as fee_session:
+                                from sqlalchemy import select
+                                t = (await fee_session.execute(
+                                    select(Trade).where(Trade.id == _trade_id)
+                                )).scalar_one_or_none()
+                                if t and transfer_result.success:
+                                    t.fee_tx_hash = transfer_result.tx_hash
+                                    # Also update fee record
+                                    fr = (await fee_session.execute(
+                                        select(FeeRecord).where(FeeRecord.trade_id == _trade_id)
+                                    )).scalar_one_or_none()
+                                    if fr:
+                                        fr.tx_hash = transfer_result.tx_hash
+                                        fr.confirmed_on_chain = True
+                                    await fee_session.commit()
+                                    logger.info(
+                                        f"[{_tg_id}] ✅ Fee collected in background: "
+                                        f"{_fee_amount:.4f} USDC (tx={transfer_result.tx_hash[:16]}...)"
+                                    )
+                                elif not transfer_result.success:
+                                    logger.error(
+                                        f"[{_tg_id}] Fee transfer failed: {transfer_result.error}"
+                                    )
+                        except Exception as e:
+                            logger.error(f"[{_tg_id}] Background fee error: {e}")
+
+                    asyncio.create_task(_collect_fee_background())
+                    fee_tx_hash = "pending_background"  # placeholder
+                elif fee_result.fee_amount < MIN_FEE_USDC:
+                    logger.debug(
+                        f"[{tg_id}] Skipping fee transfer: {fee_result.fee_amount:.4f} USDC "
+                        f"< {MIN_FEE_USDC} minimum (gas > fee)"
+                    )
+
+                # Record fee (tx_hash updated later by background task if needed)
                 fee_record = FeeRecord(
                     user_id=user.id,
                     trade_id=trade.id,
@@ -425,13 +462,13 @@ class CopyTradeEngine:
                     fee_amount=fee_result.fee_amount,
                     net_amount=fee_result.net_amount,
                     fees_wallet=fee_result.fees_wallet,
-                    tx_hash=fee_tx_hash,
-                    confirmed_on_chain=bool(fee_tx_hash and fee_tx_hash != "paper_fee_simulated"),
+                    tx_hash=fee_tx_hash if fee_tx_hash != "pending_background" else None,
+                    confirmed_on_chain=bool(fee_tx_hash and fee_tx_hash not in ("paper_fee_simulated", "pending_background", None)),
                     is_paper=is_paper,
                 )
                 session.add(fee_record)
 
-                # Finalize
+                # Finalize — INSTANT, no waiting for fee transfer
                 elapsed = time.monotonic() - start_time
                 trade.execution_time_ms = int(elapsed * 1000)
                 trade.executed_at = datetime.utcnow()
