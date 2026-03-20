@@ -215,23 +215,66 @@ class BlockchainListener:
                 backoff = min(backoff * 2, 60)
 
     async def _listen_with_subscription(self, w3: AsyncWeb3) -> None:
-        """Use eth_subscribe for real-time log streaming (preferred)."""
+        """Use eth_subscribe for real-time log streaming (preferred).
+
+        Strategy:
+        1. Try eth_subscribe("logs") — direct log subscription (fastest,
+           but requires Alchemy Growth plan or compatible node).
+        2. Fallback to eth_subscribe("newHeads") — subscribe to new blocks,
+           then fetch OrderFilled logs for each block instantly. Works on
+           ALL Alchemy plans including free. Nearly as fast (~0.5s extra).
+        """
         contracts = [
             w3.to_checksum_address(CTF_EXCHANGE),
             w3.to_checksum_address(NEGRISK_CTF_EXCHANGE),
         ]
 
-        filter_params = {
-            "address": contracts,
-            "topics": [ORDER_FILLED_TOPIC],
-        }
+        # ── Attempt 1: direct log subscription ──
+        try:
+            filter_params = {
+                "address": contracts,
+                "topics": [ORDER_FILLED_TOPIC],
+            }
+            logger.info("Subscribing to OrderFilled logs directly...")
+            sub_id = await w3.eth.subscribe("logs", filter_params)
+            logger.info(f"✅ Subscribed to logs (sub_id={sub_id})")
 
-        logger.info(
-            f"Subscribing to OrderFilled events on {len(contracts)} contracts..."
-        )
+            try:
+                async for msg in w3.socket.process_subscriptions():
+                    if not self._running:
+                        break
+                    try:
+                        result = msg.get("result", msg)
+                        await self._handle_log(result)
+                    except Exception as e:
+                        logger.error(f"Error processing log event: {e}")
+            finally:
+                try:
+                    await w3.eth.unsubscribe(sub_id)
+                except Exception:
+                    pass
+            return  # if we get here cleanly, done
 
-        sub_id = await w3.eth.subscribe("logs", filter_params)
-        logger.info(f"Subscribed to logs (sub_id={sub_id})")
+        except Exception as log_err:
+            logger.warning(
+                f"eth_subscribe('logs') not supported ({log_err}), "
+                "using newHeads + getLogs strategy..."
+            )
+
+        # ── Attempt 2: newHeads subscription + getLogs per block ──
+        await self._listen_with_new_heads(w3, contracts)
+
+    async def _listen_with_new_heads(
+        self, w3: AsyncWeb3, contracts: list
+    ) -> None:
+        """Subscribe to newHeads and fetch OrderFilled logs for each block.
+
+        Works on all Alchemy plans (including free).
+        Latency: block time (~2s) + 1 RPC call (~200ms) ≈ 2.2s.
+        """
+        sub_id = await w3.eth.subscribe("newHeads")
+        logger.info(f"✅ Subscribed to newHeads (sub_id={sub_id}) — "
+                     "will fetch OrderFilled logs per block")
 
         try:
             async for msg in w3.socket.process_subscriptions():
@@ -239,9 +282,30 @@ class BlockchainListener:
                     break
                 try:
                     result = msg.get("result", msg)
-                    await self._handle_log(result)
+                    block_num = result.get("number")
+                    if block_num is None:
+                        continue
+
+                    # Convert hex block number if needed
+                    if isinstance(block_num, str):
+                        block_num = int(block_num, 16)
+
+                    # Fetch OrderFilled logs for this specific block
+                    logs = await w3.eth.get_logs({
+                        "fromBlock": block_num,
+                        "toBlock": block_num,
+                        "address": contracts,
+                        "topics": [ORDER_FILLED_TOPIC],
+                    })
+
+                    for log in logs:
+                        try:
+                            await self._handle_log(log)
+                        except Exception as e:
+                            logger.error(f"Error processing log: {e}")
+
                 except Exception as e:
-                    logger.error(f"Error processing log event: {e}")
+                    logger.error(f"Error processing newHead: {e}")
         finally:
             try:
                 await w3.eth.unsubscribe(sub_id)
