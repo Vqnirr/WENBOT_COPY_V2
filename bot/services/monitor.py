@@ -236,12 +236,20 @@ class MultiMasterMonitor:
     # ── Polling loop (safety net) ──────────────────────────────
 
     async def _poll_loop(self) -> None:
-        """Fast polling loop — backup for anything blockchain might miss."""
+        """Fast polling loop — backup for anything blockchain might miss.
+
+        OPTIMIZATION: Sleeps longer (30s) when 0 wallets are watched to save API quota.
+        """
         # Initial snapshot for all wallets
         await self._snapshot_all(initial=True)
 
         while self._is_running:
             try:
+                # OPTIMIZATION: Don't burn API calls if no wallets watched
+                if not self._wallet_states:
+                    await asyncio.sleep(30)
+                    continue
+
                 interval = (
                     self._CB_DEGRADED_INTERVAL
                     if self._degraded_mode

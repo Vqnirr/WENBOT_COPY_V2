@@ -271,6 +271,8 @@ class BlockchainListener:
 
         Works on all Alchemy plans (including free).
         Latency: block time (~2s) + 1 RPC call (~200ms) ≈ 2.2s.
+
+        OPTIMIZATION: Skips get_logs when 0 wallets are watched (saves RPC quota).
         """
         sub_id = await w3.eth.subscribe("newHeads")
         logger.info(f"✅ Subscribed to newHeads (sub_id={sub_id}) — "
@@ -281,6 +283,10 @@ class BlockchainListener:
                 if not self._running:
                     break
                 try:
+                    # OPTIMIZATION: Skip RPC call if no wallets to watch
+                    if not self._watched_wallets:
+                        continue
+
                     result = msg.get("result", msg)
                     block_num = result.get("number")
                     if block_num is None:
@@ -313,7 +319,10 @@ class BlockchainListener:
                 pass
 
     async def _listen_with_polling(self, w3: AsyncWeb3) -> None:
-        """Fallback: poll for new logs every 2 seconds."""
+        """Fallback: poll for new logs every 2 seconds.
+
+        OPTIMIZATION: Skips RPC calls when 0 wallets are watched.
+        """
         contracts = [
             w3.to_checksum_address(CTF_EXCHANGE),
             w3.to_checksum_address(NEGRISK_CTF_EXCHANGE),
@@ -324,6 +333,11 @@ class BlockchainListener:
 
         while self._running:
             try:
+                # OPTIMIZATION: Sleep longer if no wallets to watch
+                if not self._watched_wallets:
+                    await asyncio.sleep(10)
+                    continue
+
                 current_block = await w3.eth.block_number
                 if current_block <= last_block:
                     await asyncio.sleep(2)

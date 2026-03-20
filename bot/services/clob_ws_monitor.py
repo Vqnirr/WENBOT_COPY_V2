@@ -70,7 +70,7 @@ class ClobWsMonitor:
         while self._running:
             try:
                 logger.info("Connecting to Polymarket CLOB WebSocket...")
-                async with websockets.connect(CLOB_WS_URL, ping_interval=10, ping_timeout=20) as ws:
+                async with websockets.connect(CLOB_WS_URL, ping_interval=30, ping_timeout=60) as ws:
                     logger.info("Connected to CLOB WebSocket")
                     backoff = 5  # reset backoff on successful connect
                     await self._listen(ws)

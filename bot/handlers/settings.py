@@ -358,7 +358,7 @@ async def setting_selected(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await query.answer()
 
     data = query.data  # e.g., "set_allocated_capital"
-    field = data.replace("set_", "")
+    field = context.user_data.pop("_force_field", None) or data.replace("set_", "")
 
     if field == "close":
         from bot.handlers.menu import _send_main_menu
@@ -598,6 +598,140 @@ async def setting_selected(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
         )
         return MAIN_MENU
+
+    # ── Categories filter sub-menu ──
+    if field == "categories":
+        ALL_CATEGORIES = [
+            ("🪙 Crypto", "Crypto"),
+            ("🏛️ Politics", "Politics"),
+            ("⚽ Sports", "Sports"),
+            ("📈 Economy", "Economy"),
+            ("🎬 Entertainment", "Entertainment"),
+            ("💻 Tech", "Tech"),
+            ("🌤️ Weather", "Weather"),
+            ("🔬 Science", "Science"),
+        ]
+        async with async_session() as session:
+            user = await get_user_by_telegram_id(session, query.from_user.id)
+            us = await get_or_create_settings(session, user)
+            active_cats = list(us.categories or [])
+
+        keyboard = []
+        for label, cat_key in ALL_CATEGORIES:
+            is_active = cat_key in active_cats
+            btn_label = f"✅ {label}" if is_active else f"⬜ {label}"
+            keyboard.append([InlineKeyboardButton(
+                btn_label, callback_data=f"set_cat_toggle_{cat_key}"
+            )])
+        keyboard.append([InlineKeyboardButton("🔄 Tout activer", callback_data="set_cat_all")])
+        keyboard.append([InlineKeyboardButton("❌ Tout désactiver", callback_data="set_cat_none")])
+        keyboard.append([InlineKeyboardButton("⬅️ Retour", callback_data="set_advanced")])
+
+        n_active = len(active_cats)
+        filter_status = f"**{n_active}/{len(ALL_CATEGORIES)}** catégories actives" if active_cats else "**Aucun filtre** (tous les marchés copiés)"
+        await query.edit_message_text(
+            "📋 **Filtre par catégorie de marché**\n"
+            "━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"État : {filter_status}\n\n"
+            "**Comment ça marche :**\n"
+            "Si vous activez des catégories, seuls les marchés "
+            "correspondants seront copiés. Si aucune catégorie n'est "
+            "sélectionnée, tous les marchés sont copiés.\n\n"
+            "Cliquez pour activer/désactiver :",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+        return MAIN_MENU
+
+    # Handle category toggle
+    if field.startswith("cat_toggle_"):
+        cat_key = field.replace("cat_toggle_", "")
+        async with async_session() as session:
+            user = await get_user_by_telegram_id(session, query.from_user.id)
+            us = await get_or_create_settings(session, user)
+            cats = list(us.categories or [])
+            if cat_key in cats:
+                cats.remove(cat_key)
+            else:
+                cats.append(cat_key)
+            await update_setting(session, us, "categories", cats)
+        # Re-display the categories menu
+        context.user_data["_force_field"] = "categories"
+        return await setting_selected(update, context)
+
+    if field == "cat_all":
+        ALL_CAT_KEYS = ["Crypto", "Politics", "Sports", "Economy", "Entertainment", "Tech", "Weather", "Science"]
+        async with async_session() as session:
+            user = await get_user_by_telegram_id(session, query.from_user.id)
+            us = await get_or_create_settings(session, user)
+            await update_setting(session, us, "categories", ALL_CAT_KEYS)
+        context.user_data["_force_field"] = "categories"
+        return await setting_selected(update, context)
+
+    if field == "cat_none":
+        async with async_session() as session:
+            user = await get_user_by_telegram_id(session, query.from_user.id)
+            us = await get_or_create_settings(session, user)
+            await update_setting(session, us, "categories", [])
+        context.user_data["_force_field"] = "categories"
+        return await setting_selected(update, context)
+
+    # ── Blacklisted markets sub-menu ──
+    if field == "blacklisted_markets":
+        async with async_session() as session:
+            user = await get_user_by_telegram_id(session, query.from_user.id)
+            us = await get_or_create_settings(session, user)
+            blacklist = list(us.blacklisted_markets or [])
+
+        keyboard = []
+        for i, market_id in enumerate(blacklist):
+            short = f"{market_id[:8]}...{market_id[-4:]}" if len(market_id) > 14 else market_id
+            keyboard.append([InlineKeyboardButton(
+                f"❌ Retirer {short}", callback_data=f"set_bl_rm_{i}"
+            )])
+        keyboard.append([InlineKeyboardButton("➕ Ajouter un marché", callback_data="set_bl_add")])
+        keyboard.append([InlineKeyboardButton("⬅️ Retour", callback_data="set_advanced")])
+
+        n = len(blacklist)
+        await query.edit_message_text(
+            "🚫 **Marchés blacklistés**\n"
+            "━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"**{n}** marché(s) blacklisté(s)\n\n"
+            "**Comment ça marche :**\n"
+            "Les trades sur ces marchés ne seront jamais copiés, "
+            "même si le master trader y entre.\n\n"
+            "Pour ajouter un marché, cliquez « ➕ Ajouter » et "
+            "envoyez l'ID du marché (condition_id Polymarket).",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+        return MAIN_MENU
+
+    if field.startswith("bl_rm_"):
+        idx = int(field.replace("bl_rm_", ""))
+        async with async_session() as session:
+            user = await get_user_by_telegram_id(session, query.from_user.id)
+            us = await get_or_create_settings(session, user)
+            blacklist = list(us.blacklisted_markets or [])
+            if 0 <= idx < len(blacklist):
+                removed = blacklist.pop(idx)
+                await update_setting(session, us, "blacklisted_markets", blacklist)
+        context.user_data["_force_field"] = "blacklisted_markets"
+        return await setting_selected(update, context)
+
+    if field == "bl_add":
+        context.user_data["editing_field"] = "blacklist_add"
+        keyboard = [[InlineKeyboardButton("⬅️ Retour", callback_data="set_blacklisted_markets")]]
+        await query.edit_message_text(
+            "🚫 **Ajouter un marché à la blacklist**\n"
+            "━━━━━━━━━━━━━━━━━━━━\n\n"
+            "Envoyez l'ID du marché (condition_id) à blacklister.\n\n"
+            "💡 Vous trouverez cet ID dans l'URL Polymarket du marché "
+            "ou dans les détails d'un trade copié.",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+        return EDIT_VALUE
 
     # Toggle fields (boolean)
     if field in ("manual_confirmation", "auto_bridge_sol", "use_gamma_monitor", "use_ws_monitor"):
@@ -898,6 +1032,28 @@ async def receive_setting_value(
         return ConversationHandler.END
 
     raw = update.message.text.strip()
+
+    # Special case: blacklist add (text input, not numeric)
+    if field == "blacklist_add":
+        market_id = raw.strip()
+        if len(market_id) < 10:
+            await update.message.reply_text("❌ ID de marché trop court. Réessayez.")
+            return EDIT_VALUE
+        async with async_session() as session:
+            user = await get_user_by_telegram_id(session, update.effective_user.id)
+            us = await get_or_create_settings(session, user)
+            blacklist = list(us.blacklisted_markets or [])
+            if market_id not in blacklist:
+                blacklist.append(market_id)
+                await update_setting(session, us, "blacklisted_markets", blacklist)
+            text, keyboard = _build_main_menu(us, user.paper_trading)
+        await update.message.reply_text(
+            f"✅ Marché `{market_id[:12]}...` ajouté à la blacklist.\n\n" + text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+        context.user_data.pop("editing_field", None)
+        return MAIN_MENU
 
     # Parse value
     try:
