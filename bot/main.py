@@ -167,8 +167,10 @@ async def main() -> None:
             logger.warning(f"L1 CLOB WS subscription sync failed: {e}")
 
     # ── L2: Blockchain Listener — 1 BLOC ───────────────────
+    # DISABLED by default: costs ~43k Alchemy RPC calls/day.
+    # L1 (CLOB WS) is faster AND free. Enable only with paid Alchemy plan.
     blockchain_listener = None
-    if settings.polygon_wss_url:
+    if settings.enable_l2_blockchain and settings.polygon_wss_url:
         from bot.services.blockchain_listener import (
             BlockchainListener,
             OrderFilledEvent,
@@ -186,11 +188,11 @@ async def main() -> None:
             wss_url=settings.polygon_wss_url,
             on_trade_detected=on_blockchain_trade,
         )
-        logger.info("L2 BlockchainListener configured")
+        logger.info("L2 BlockchainListener configured (Alchemy WSS)")
     else:
-        logger.warning(
-            "No POLYGON_WSS_URL — L2 (blockchain) disabled. "
-            "L1 (CLOB WS) + L3 (polling) still active."
+        logger.info(
+            "L2 Blockchain disabled (ENABLE_L2_BLOCKCHAIN=false). "
+            "Using L1 CLOB WS (fastest, free) + L3 Polling (safety net)."
         )
 
     scheduler = setup_scheduler(monitor, bot=app.bot)

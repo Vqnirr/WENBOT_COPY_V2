@@ -18,8 +18,9 @@ class Settings(BaseSettings):
 
     # Monitoring
     # Default 2s for fast copy-trading. WebSocket handles instant detection;
-    # polling is the safety net. Set MONITOR_POLL_INTERVAL=1 for fastest.
-    monitor_poll_interval: int = Field(default=2, ge=1, le=120)
+    # L3 polling is the safety net. L1 CLOB WS handles fast detection.
+    # 15s is enough as backup — saves API calls vs 2s.
+    monitor_poll_interval: int = Field(default=15, ge=1, le=120)
 
     # DB & Redis
     postgres_password: str = ""  # used by docker-compose for PostgreSQL container
@@ -45,6 +46,11 @@ class Settings(BaseSettings):
     # Exemple : wss://polygon-mainnet.g.alchemy.com/v2/VOTRE_CLE
     # Si vide, le blockchain listener ne démarre pas (fallback polling seul)
     polygon_wss_url: str = ""
+
+    # L2 Blockchain Listener — consomme beaucoup de quota Alchemy (1 get_logs par bloc)
+    # Désactivé par défaut car L1 CLOB WS est plus rapide ET gratuit.
+    # Activer seulement avec Alchemy Growth plan ou node dédié.
+    enable_l2_blockchain: bool = False
 
     # Dashboard web
     dashboard_enabled: bool = True
