@@ -48,7 +48,7 @@ NEGRISK_CTF_EXCHANGE = "0xC5d563A36AE78145C45a50134d48A1215220f80a"
 # )
 #
 # Topic0 = keccak256("OrderFilled(bytes32,address,address,uint256,uint256,uint256,uint256,uint256)")
-ORDER_FILLED_TOPIC = AsyncWeb3.keccak(
+ORDER_FILLED_TOPIC = "0x" + AsyncWeb3.keccak(
     text="OrderFilled(bytes32,address,address,uint256,uint256,uint256,uint256,uint256)"
 ).hex()
 
