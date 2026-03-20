@@ -122,7 +122,7 @@ async def scrape_leaderboard(
 
     # Extract __NEXT_DATA__ JSON
     match = re.search(
-        r'<script\s+id="__NEXT_DATA__"\s+type="application/json">(.*?)</script>',
+        r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>',
         html,
         re.DOTALL,
     )

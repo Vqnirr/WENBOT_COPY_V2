@@ -439,7 +439,7 @@ class PolymarketClient:
         # Step 3: Extract __NEXT_DATA__ JSON
         try:
             match = re.search(
-                r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
+                r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>',
                 html,
                 re.DOTALL,
             )
