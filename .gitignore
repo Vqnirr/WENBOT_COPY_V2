@@ -1,0 +1,23 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# IDE / Editor
+.vscode/
+.idea/
+.DS_Store
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Docker artifacts
+*.log
+
