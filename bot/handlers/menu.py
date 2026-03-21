@@ -33,12 +33,16 @@ def _build_main_menu_content(tg_user, user) -> tuple[str, list]:
     us = user.settings
     traders_count = len(us.followed_wallets) if us and us.followed_wallets else 0
 
-    # Paper wallet quick summary
+    # Always show paper balance when in paper mode
     paper_line = ""
     if user.paper_trading:
+        pnl = user.paper_balance - user.paper_initial_balance
+        pnl_emoji = "📈" if pnl >= 0 else "📉"
         paper_line = (
-            f"💰 Paper : **{user.paper_balance:.2f}** / "
+            f"\n📝 **PAPER TRADING** (simulation)\n"
+            f"   💰 Solde paper : **{user.paper_balance:.2f}** / "
             f"{user.paper_initial_balance:.2f} USDC\n"
+            f"   {pnl_emoji} PNL paper : **{pnl:+.2f} USDC**\n"
         )
 
     text = (
@@ -47,8 +51,8 @@ def _build_main_menu_content(tg_user, user) -> tuple[str, list]:
         f"Bonjour **{tg_user.first_name}** !\n\n"
         f"📬 Wallet : {wallet_short}\n"
         f"🎛️ {status} • {mode}\n"
-        f"{paper_line}"
         f"👥 {traders_count} trader(s) suivi(s)\n"
+        f"{paper_line}"
     )
 
     if not user.wallet_address:
@@ -337,6 +341,9 @@ async def menu_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         wallets = user.wallets or []
         primary_address = user.wallet_address or ""
         has_encrypted_pk = user.encrypted_private_key is not None
+        is_paper = user.paper_trading
+        paper_bal = user.paper_balance or 0.0
+        paper_init = user.paper_initial_balance or 1000.0
 
     if primary_address:
         usdc_native, usdc_e = await polygon_client.get_usdc_balances(primary_address)
@@ -349,24 +356,45 @@ async def menu_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     extra = ""
     if usdc_e > 0 and usdc_native == 0:
         extra = (
-            "\n\n⚠️ Vous avez des **USDC.e (anciens USDC bridgés)** sur ce wallet.\n"
-            "Ils ne sont pas directement utilisables pour trader sur Polymarket.\n"
-            "Swappez-les en **USDC natif** sur Polygon pour qu'ils soient visibles ici."
+            "\n⚠️ Vous avez des **USDC.e (anciens USDC bridgés)** sur ce wallet.\n"
+            "Swappez-les en **USDC natif** sur Polygon."
+        )
+
+    # Note about 0 balance
+    if primary_address and usdc_native == 0 and usdc_e == 0:
+        extra += (
+            "\n💡 _Solde à 0 ? Si vous avez des positions ouvertes "
+            "sur Polymarket, vos USDC sont déposés dans le contrat "
+            "d'échange (normal). Ils reviendront quand les marchés "
+            "seront résolus ou vos positions vendues._"
         )
 
     header = "👛 **WALLETS**\n━━━━━━━━━━━━━━━━━━━━\n\n"
+
+    # Paper trading section
+    paper_block = ""
+    if is_paper:
+        pnl = paper_bal - paper_init
+        pnl_e = "📈" if pnl >= 0 else "📉"
+        paper_block = (
+            "📝 **MODE PAPER** (simulation — pas de vrais fonds)\n"
+            f"   💰 Solde : **{paper_bal:.2f}** / "
+            f"{paper_init:.2f} USDC\n"
+            f"   {pnl_e} PNL : **{pnl:+.2f} USDC**\n\n"
+        )
+
     if primary_address:
         wallet_block = (
-            f"🔷 **Polygon (principal)** — utilisé pour le copy-trading\n"
+            f"🔷 **Wallet Polygon (réel)** — on-chain\n"
             f"   📬 Adresse : {wallet_short}\n"
-            f"   💵 USDC natif (Polymarket) : **{usdc_native:.2f}**\n"
+            f"   💵 USDC natif : **{usdc_native:.2f}**\n"
             f"   💵 USDC.e (bridgé) : **{usdc_e:.2f}**\n"
             f"   ⛽ POL (gas) : **{pol:.4f}**\n"
         )
     else:
         wallet_block = (
-            "🔷 **Polygon (principal)** — aucun wallet configuré\n"
-            "   👉 Utilisez « 🧭 Configurer mon wallet » pour créer ou importer un wallet.\n"
+            "🔷 **Wallet Polygon** — aucun wallet configuré\n"
+            "   👉 Utilisez « 🧭 Configurer mon wallet » pour commencer.\n"
         )
 
     # Autres wallets enregistrés (archives / consultation)
@@ -387,7 +415,7 @@ async def menu_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     else:
         others_block = ""
 
-    text = header + wallet_block + others_block + extra
+    text = header + paper_block + wallet_block + others_block + extra
 
     # Compter les wallets enregistrés pour proposer le switch
     has_multiple_wallets = len([w for w in wallets if w.chain == "polygon"]) > 1

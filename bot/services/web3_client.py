@@ -114,8 +114,10 @@ ERC20_ABI = [
 # liste sera utilisé par défaut.
 POLYGON_RPC_URLS = [
     settings.polygon_rpc_url or "https://polygon.llamarpc.com",
+    "https://polygon.llamarpc.com",
+    "https://polygon-rpc.com",
     "https://rpc.ankr.com/polygon",
-    "https://polygon-mainnet.g.alchemy.com/v2/demo",
+    "https://polygon-bor-rpc.publicnode.com",
 ]
 
 
@@ -216,6 +218,9 @@ class PolygonClient:
             logger.error(
                 f"Failed to get detailed USDC balances for {wallet_address[:10]}...: {e}"
             )
+            # Try fallback RPC
+            if self._switch_to_fallback():
+                return await self.get_usdc_balances(wallet_address)
             return 0.0, 0.0
 
     async def get_matic_balance(self, wallet_address: str) -> float:
