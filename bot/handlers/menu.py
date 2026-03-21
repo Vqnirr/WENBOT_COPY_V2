@@ -113,7 +113,7 @@ async def _enrich_menu_text(session, user, text: str) -> str:
     extra_lines: list[str] = []
 
     # ── 1. Live USDC balance (if wallet configured) ──
-    if user.wallet_address and not user.paper_trading:
+    if user.wallet_address:
         try:
             usdc, _ = await polygon_client.get_usdc_balances(user.wallet_address)
             pol = await polygon_client.get_matic_balance(user.wallet_address)
@@ -2395,6 +2395,7 @@ async def onboard_to_main_menu(update: Update, context: ContextTypes.DEFAULT_TYP
             user = await create_user(session, tg_user.id, username=tg_user.username)
 
         text, keyboard = _build_main_menu_content(tg_user, user)
+        text = await _enrich_menu_text(session, user, text)
 
     await query.message.reply_text(
         text,
