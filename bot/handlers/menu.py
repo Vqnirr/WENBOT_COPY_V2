@@ -2288,6 +2288,70 @@ async def menu_back(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 + "\n"
             )
 
+        # ── Redeemable positions + pending redeems ──
+        try:
+            from bot.models.trade import Trade, TradeStatus, TradeSide
+
+            # 1. Pending on-chain redeems (settled + won but not yet redeemed)
+            pending_result = await session.execute(
+                select(Trade).where(
+                    Trade.user_id == user.id,
+                    Trade.is_settled == True,  # noqa: E712
+                    Trade.is_redeemed == False,  # noqa: E712
+                    Trade.is_paper == False,  # noqa: E712
+                    Trade.settlement_pnl > 0,
+                )
+            )
+            pending_redeems = list(pending_result.scalars().all())
+            if pending_redeems:
+                pending_total = sum(
+                    (t.shares or (t.net_amount_usdc / t.price if t.price > 0 else 0))
+                    for t in pending_redeems
+                )
+                text += (
+                    f"\n⏳ **{len(pending_redeems)} position(s) à récupérer**\n"
+                    f"   💵 ~{pending_total:.2f} USDC en attente de redeem\n"
+                )
+
+            # 2. Successfully redeemed recently (last 24h)
+            from datetime import datetime, timezone, timedelta
+            cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+            redeemed_result = await session.execute(
+                select(func.count(), func.sum(Trade.settlement_pnl)).where(
+                    Trade.user_id == user.id,
+                    Trade.is_redeemed == True,  # noqa: E712
+                    Trade.is_paper == False,  # noqa: E712
+                    Trade.executed_at >= cutoff,
+                )
+            )
+            row = redeemed_result.one_or_none()
+            if row and row[0] and row[0] > 0:
+                text += (
+                    f"✅ **{row[0]} position(s) récupérée(s)** (24h)\n"
+                    f"   💰 PNL : {row[1]:+,.2f} USDC\n"
+                )
+
+            # 3. Check redeemable positions via Polymarket API (resolved but unclaimed)
+            if user.wallet_address:
+                from bot.services.polymarket import polymarket_client
+                try:
+                    positions = await polymarket_client.get_positions_by_address(
+                        user.wallet_address
+                    )
+                    redeemable = [p for p in positions if p.redeemable and p.size > 0]
+                    if redeemable:
+                        redeem_value = sum(p.size for p in redeemable)  # shares × $1
+                        text += (
+                            f"\n🎯 **{len(redeemable)} position(s) résolue(s)** "
+                            f"sur Polymarket\n"
+                            f"   💎 ~{redeem_value:.2f} USDC à claim\n"
+                        )
+                except Exception as e:
+                    logger.debug(f"Failed to check redeemable positions: {e}")
+
+        except Exception as e:
+            logger.debug(f"Failed to add redeem info to menu: {e}")
+
     await query.edit_message_text(
         text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
     )
@@ -3461,6 +3525,10 @@ async def scan_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         results = await run_scan(filters, progress_callback=_progress)
 
+        # Store results for HTML report generation
+        context.user_data["scan_results"] = results
+        context.user_data["scan_filters"] = cfg
+
         # Build results message
         if not results:
             await query.edit_message_text(
@@ -3532,6 +3600,11 @@ async def scan_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             text = text[:3750] + "\n\n_… résultats tronqués_"
 
         keyboard.append([
+            InlineKeyboardButton(
+                "📊 Rapport HTML détaillé", callback_data="scan_report_html"
+            ),
+        ])
+        keyboard.append([
             InlineKeyboardButton("⬅️ Modifier les filtres", callback_data="menu_scanner"),
         ])
         keyboard.append([
@@ -3553,6 +3626,297 @@ async def scan_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 [InlineKeyboardButton("🏠 Menu", callback_data="menu_back")],
             ]),
         )
+
+
+def _generate_scan_report_html(results: list, scan_cfg: dict) -> "io.BytesIO":
+    """Generate a detailed HTML comparison report for all scanned traders."""
+    import io
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    cats = ", ".join(scan_cfg.get("categories", ["All"]))
+
+    # ── Trader cards ──
+    trader_cards = ""
+    for i, t in enumerate(results[:30]):  # Max 30 in report
+        name = t.pseudonym or t.username or f"{t.wallet[:6]}…{t.wallet[-4:]}"
+        name_safe = name.replace("<", "&lt;").replace(">", "&gt;")
+        w_short = f"{t.wallet[:6]}…{t.wallet[-4:]}"
+        pnl_color = "#4ade80" if t.pnl_total >= 0 else "#f87171"
+
+        # PNL badges
+        def _pnl_badge(val, label, has_data=True):
+            if not has_data:
+                return f'<span class="badge badge-na">{label}: N/A</span>'
+            c = "#4ade80" if val >= 0 else "#f87171"
+            return f'<span class="badge" style="color:{c}">{label}: {val:+,.0f}$</span>'
+
+        pnl_1d = _pnl_badge(t.pnl_1d, "1D", t.has_profile_data)
+        pnl_1w = _pnl_badge(t.pnl_1w, "1W", t.has_profile_data)
+        pnl_1m = _pnl_badge(t.pnl_1m, "1M", True)  # 1M always from leaderboard
+        pnl_total = _pnl_badge(t.pnl_total, "Total", True)
+
+        # Efficiency
+        eff = f"{t.pnl_volume_ratio:.1f}%" if t.volume > 0 else "N/A"
+
+        # Markets & volume
+        markets = f"{t.markets_traded}" if t.has_profile_data else "—"
+        volume = f"{t.volume:,.0f}$" if t.volume > 0 else "—"
+
+        # Rank badge
+        rank_class = "gold" if i < 3 else ("silver" if i < 10 else "")
+        rank_emoji = ["🥇", "🥈", "🥉"][i] if i < 3 else f"#{i + 1}"
+
+        # Positions value
+        pos_val = f"{t.positions_value:,.0f}$" if t.positions_value > 0 else "—"
+        largest_win = f"{t.largest_win:+,.0f}$" if t.largest_win != 0 else "—"
+
+        trader_cards += f"""
+        <div class="trader-card">
+            <div class="trader-header">
+                <div class="rank {rank_class}">{rank_emoji}</div>
+                <div class="trader-name">
+                    <strong>{name_safe}</strong>
+                    <span class="wallet-addr">{w_short}</span>
+                </div>
+                <div class="pnl-total" style="color:{pnl_color}">
+                    {t.pnl_total:+,.0f}$
+                </div>
+            </div>
+            <div class="pnl-row">
+                {pnl_1d} {pnl_1w} {pnl_1m} {pnl_total}
+            </div>
+            <div class="stats-row">
+                <div class="mini-stat">
+                    <span class="mini-label">📊 Marchés</span>
+                    <span class="mini-val">{markets}</span>
+                </div>
+                <div class="mini-stat">
+                    <span class="mini-label">💵 Volume</span>
+                    <span class="mini-val">{volume}</span>
+                </div>
+                <div class="mini-stat">
+                    <span class="mini-label">⚡ Efficacité</span>
+                    <span class="mini-val">{eff}</span>
+                </div>
+                <div class="mini-stat">
+                    <span class="mini-label">💼 Positions</span>
+                    <span class="mini-val">{pos_val}</span>
+                </div>
+                <div class="mini-stat">
+                    <span class="mini-label">🏆 Plus gros gain</span>
+                    <span class="mini-val">{largest_win}</span>
+                </div>
+            </div>
+            <div class="polymarket-link">
+                <a href="https://polymarket.com/portfolio/{t.wallet}" target="_blank">
+                    Voir sur Polymarket ↗
+                </a>
+            </div>
+        </div>"""
+
+    # ── Summary stats ──
+    total_traders = len(results)
+    avg_pnl = sum(t.pnl_total for t in results) / max(total_traders, 1)
+    avg_volume = sum(t.volume for t in results) / max(total_traders, 1)
+    profitable = sum(1 for t in results if t.pnl_total > 0)
+    top_pnl = max((t.pnl_total for t in results), default=0)
+    top_volume = max((t.volume for t in results), default=0)
+
+    # ── Ranking table ──
+    table_rows = ""
+    for i, t in enumerate(results[:30]):
+        name = t.pseudonym or t.username or f"{t.wallet[:6]}…{t.wallet[-4:]}"
+        name_safe = name.replace("<", "&lt;").replace(">", "&gt;")
+        pnl_c = "#4ade80" if t.pnl_total >= 0 else "#f87171"
+        pnl_1d_str = f"{t.pnl_1d:+,.0f}" if t.has_profile_data else "—"
+        pnl_1w_str = f"{t.pnl_1w:+,.0f}" if t.has_profile_data else "—"
+        eff = f"{t.pnl_volume_ratio:.1f}%" if t.volume > 0 else "—"
+        table_rows += f"""<tr>
+            <td>{i + 1}</td>
+            <td><strong>{name_safe}</strong></td>
+            <td style="color:{pnl_c}">{t.pnl_total:+,.0f}$</td>
+            <td>{pnl_1d_str}</td>
+            <td>{pnl_1w_str}</td>
+            <td>{t.pnl_1m:+,.0f}$</td>
+            <td>{t.volume:,.0f}$</td>
+            <td>{t.markets_traded if t.has_profile_data else '—'}</td>
+            <td>{eff}</td>
+        </tr>"""
+
+    html = f"""<!DOCTYPE html>
+<html lang="fr"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scan Traders — WenPolymarket</title>
+<style>
+*{{margin:0;padding:0;box-sizing:border-box}}
+body{{background:#0a0a0f;color:#e0e0e0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:16px;max-width:1100px;margin:0 auto}}
+h1{{color:#f59e0b;font-size:1.6em;margin-bottom:4px}}
+h2{{color:#f59e0b;font-size:1.15em;margin:24px 0 10px;border-bottom:1px solid #333;padding-bottom:6px}}
+
+.header{{background:linear-gradient(135deg,#1a1a2e,#16213e);border-radius:14px;padding:20px;margin-bottom:20px;border:1px solid #333}}
+.header .sub{{color:#888;font-size:0.85em;margin-top:4px}}
+.header .filters{{color:#aaa;font-size:0.8em;margin-top:8px;padding:8px;background:#0d0d1a;border-radius:8px}}
+
+.summary{{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:16px 0}}
+.summary .card{{background:linear-gradient(135deg,#1a1a2e,#1e1e3a);border-radius:10px;padding:14px;text-align:center;border:1px solid #2a2a4a}}
+.summary .card .val{{font-size:1.5em;font-weight:bold;color:#f59e0b}}
+.summary .card .lbl{{color:#888;font-size:0.78em;margin-top:2px}}
+
+.trader-card{{background:#111122;border-radius:12px;padding:16px;margin-bottom:12px;border:1px solid #222;transition:border-color 0.2s}}
+.trader-card:hover{{border-color:#f59e0b}}
+.trader-header{{display:flex;align-items:center;gap:12px;margin-bottom:10px}}
+.rank{{font-size:1.3em;min-width:36px;text-align:center}}
+.rank.gold{{color:#f59e0b}}
+.rank.silver{{color:#c0c0c0}}
+.trader-name{{flex:1}}
+.trader-name strong{{font-size:1.05em;display:block}}
+.wallet-addr{{color:#666;font-size:0.78em;font-family:monospace}}
+.pnl-total{{font-size:1.4em;font-weight:bold}}
+
+.pnl-row{{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}}
+.badge{{background:#1a1a30;padding:4px 10px;border-radius:6px;font-size:0.8em;font-weight:600}}
+.badge-na{{color:#666}}
+
+.stats-row{{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px;margin-bottom:8px}}
+.mini-stat{{background:#0d0d1a;border-radius:8px;padding:8px;text-align:center}}
+.mini-label{{display:block;color:#888;font-size:0.7em}}
+.mini-val{{display:block;font-weight:bold;font-size:0.95em;margin-top:2px}}
+
+.polymarket-link{{text-align:right}}
+.polymarket-link a{{color:#f59e0b;text-decoration:none;font-size:0.8em;opacity:0.7}}
+.polymarket-link a:hover{{opacity:1;text-decoration:underline}}
+
+table{{width:100%;border-collapse:collapse;font-size:0.82em;margin:10px 0}}
+th{{background:#1a1a2e;color:#f59e0b;padding:10px 8px;text-align:left;position:sticky;top:0}}
+td{{padding:8px;border-bottom:1px solid #1a1a2a}}
+tr:hover{{background:#111122}}
+tr:nth-child(even){{background:#0d0d16}}
+
+.footer{{text-align:center;color:#444;font-size:0.75em;margin-top:24px;padding-top:12px;border-top:1px solid #222}}
+
+.tabs{{display:flex;gap:4px;margin-bottom:12px}}
+.tab{{background:#1a1a2e;color:#888;border:none;padding:10px 18px;border-radius:8px 8px 0 0;cursor:pointer;font-size:0.9em;font-weight:600}}
+.tab.active{{background:#f59e0b;color:#000}}
+.tab-content{{display:none}}
+.tab-content.active{{display:block}}
+
+@media(max-width:600px){{
+    .stats-row{{grid-template-columns:repeat(2,1fr)}}
+    .summary{{grid-template-columns:repeat(2,1fr)}}
+    table{{font-size:0.72em}}
+}}
+</style></head><body>
+
+<div class="header">
+    <h1>🔍 Rapport de Scan Traders</h1>
+    <div class="sub">Généré le {now.strftime('%d/%m/%Y à %H:%M')} UTC — WenPolymarket Bot</div>
+    <div class="filters">
+        📂 Catégories : <strong>{cats}</strong> &nbsp;|&nbsp;
+        🎯 Filtres PNL : {'✅ 1D' if scan_cfg.get('pnl_1d') else '⬜ 1D'} •
+        {'✅ 1W' if scan_cfg.get('pnl_1w') else '⬜ 1W'} •
+        {'✅ 1M' if scan_cfg.get('pnl_1m') else '⬜ 1M'}
+    </div>
+</div>
+
+<div class="summary">
+    <div class="card"><div class="val">{total_traders}</div><div class="lbl">Traders trouvés</div></div>
+    <div class="card"><div class="val" style="color:#4ade80">{profitable}</div><div class="lbl">Profitables</div></div>
+    <div class="card"><div class="val">{avg_pnl:+,.0f}$</div><div class="lbl">PNL moyen</div></div>
+    <div class="card"><div class="val">{avg_volume:,.0f}$</div><div class="lbl">Volume moyen</div></div>
+    <div class="card"><div class="val" style="color:#4ade80">{top_pnl:+,.0f}$</div><div class="lbl">Meilleur PNL</div></div>
+    <div class="card"><div class="val">{top_volume:,.0f}$</div><div class="lbl">Top volume</div></div>
+</div>
+
+<div class="tabs">
+    <button class="tab active" onclick="switchTab('cards')">📋 Fiches</button>
+    <button class="tab" onclick="switchTab('table')">📊 Tableau</button>
+</div>
+
+<div id="tab-cards" class="tab-content active">
+    <h2>🏆 Top {min(len(results), 30)} traders</h2>
+    {trader_cards}
+</div>
+
+<div id="tab-table" class="tab-content">
+    <h2>📊 Comparaison rapide</h2>
+    <table>
+        <thead><tr>
+            <th>#</th><th>Trader</th><th>PNL Total</th><th>1D</th><th>1W</th><th>1M</th>
+            <th>Volume</th><th>Marchés</th><th>Eff.</th>
+        </tr></thead>
+        <tbody>{table_rows}</tbody>
+    </table>
+</div>
+
+<div class="footer">
+    WenPolymarket Bot — Rapport de scan automatisé<br>
+    Les données proviennent du leaderboard Polymarket et des profils publics.
+</div>
+
+<script>
+function switchTab(name){{
+    document.querySelectorAll('.tab-content').forEach(el=>el.classList.remove('active'));
+    document.querySelectorAll('.tab').forEach(el=>el.classList.remove('active'));
+    document.getElementById('tab-'+name).classList.add('active');
+    event.target.classList.add('active');
+}}
+</script>
+</body></html>"""
+
+    buf = io.BytesIO(html.encode("utf-8"))
+    buf.name = "scan_report.html"
+    buf.seek(0)
+    return buf
+
+
+async def scan_report_html(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Generate and send an HTML report for scan results."""
+    query = update.callback_query
+    await query.answer("⏳ Génération du rapport HTML…")
+
+    results = context.user_data.get("scan_results")
+    scan_cfg = context.user_data.get("scan_filters", {})
+
+    if not results:
+        await query.edit_message_text(
+            "❌ **Aucun résultat de scan en mémoire.**\n"
+            "Relance un scan d'abord.",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔍 Scanner", callback_data="menu_scanner")],
+                [InlineKeyboardButton("🏠 Menu", callback_data="menu_back")],
+            ]),
+        )
+        return
+
+    try:
+        html_buf = _generate_scan_report_html(results, scan_cfg)
+
+        from datetime import datetime, timezone
+        filename = f"scan_traders_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}.html"
+
+        await query.message.reply_document(
+            document=html_buf,
+            filename=filename,
+            caption=(
+                f"📊 **Rapport de Scan — {len(results)} traders**\n"
+                f"📂 {', '.join(scan_cfg.get('categories', ['All']))}\n"
+                f"🏆 Top PNL : {max((t.pnl_total for t in results), default=0):+,.0f}$"
+            ),
+            parse_mode="Markdown",
+        )
+    except Exception as e:
+        logger.error(f"scan_report_html error: {e}", exc_info=True)
+        try:
+            await query.edit_message_text(
+                f"❌ **Erreur rapport HTML**\n\n`{str(e)[:300]}`",
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🏠 Menu", callback_data="menu_back")],
+                ]),
+            )
+        except Exception:
+            pass
 
 
 async def scan_follow_trader(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3622,6 +3986,7 @@ def get_menu_handlers() -> list:
         CallbackQueryHandler(scan_cycle_vol_min, pattern="^scan_vol_min$"),
         CallbackQueryHandler(scan_cycle_vol_max, pattern="^scan_vol_max$"),
         CallbackQueryHandler(scan_run, pattern="^scan_run$"),
+        CallbackQueryHandler(scan_report_html, pattern="^scan_report_html$"),
         CallbackQueryHandler(scan_follow_trader, pattern=r"^scan_follow_0x[a-fA-F0-9]+$"),
         CallbackQueryHandler(paper_set_balance, pattern="^paper_set_balance$"),
         CallbackQueryHandler(paper_init_callback, pattern=r"^paper_init_\d+$"),

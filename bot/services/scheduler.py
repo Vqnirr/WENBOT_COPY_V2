@@ -39,6 +39,7 @@ async def settle_trades(bot=None) -> None:
     - Calculate PNL: winner gets shares × $1, loser gets $0
     - Store market_outcome and settlement_pnl
     - Paper mode: update paper_balance
+    - Live mode: auto-redeem winning positions on-chain
     - Notify user of result (auto-delete after 120s)
     """
     from bot.services.polymarket import polymarket_client
@@ -69,6 +70,7 @@ async def settle_trades(bot=None) -> None:
             )
 
             settled_count = 0
+            redeemed_count = 0
             checked_count = 0
             for market_id, trades in by_market.items():
                 try:
@@ -108,6 +110,14 @@ async def settle_trades(bot=None) -> None:
                         if user:
                             user.paper_balance = (user.paper_balance or 0) + payout
 
+                    # Auto-redeem on-chain for live winning trades
+                    if not trade.is_paper and won and payout > 0:
+                        redeem_result = await _try_redeem_position(
+                            session, trade, market_id
+                        )
+                        if redeem_result:
+                            redeemed_count += 1
+
                     settled_count += 1
                     logger.info(
                         f"Settled {'paper' if trade.is_paper else 'live'} "
@@ -124,12 +134,79 @@ async def settle_trades(bot=None) -> None:
 
             if settled_count > 0:
                 await session.commit()
-                logger.info(f"Settled {settled_count} trade(s) (checked {checked_count}/{len(by_market)} markets)")
+                log_msg = f"Settled {settled_count} trade(s) (checked {checked_count}/{len(by_market)} markets)"
+                if redeemed_count > 0:
+                    log_msg += f", redeemed {redeemed_count} position(s) on-chain"
+                logger.info(log_msg)
             elif checked_count > 0:
                 logger.debug(f"Checked {checked_count}/{len(by_market)} markets — none resolved yet")
 
     except Exception as e:
         logger.error(f"Error settling trades: {e}", exc_info=True)
+
+
+async def _try_redeem_position(session, trade: Trade, condition_id: str) -> bool:
+    """Try to redeem a winning position on-chain. Returns True on success."""
+    from bot.services.web3_client import polygon_client
+    from bot.services.crypto import decrypt_private_key
+
+    try:
+        user = await session.get(User, trade.user_id)
+        if not user or not user.encrypted_private_key:
+            logger.warning(f"Cannot redeem trade {trade.trade_id}: no wallet/key")
+            return False
+
+        # Decrypt the user's private key
+        private_key = decrypt_private_key(
+            user.encrypted_private_key,
+            user.key_salt,
+        )
+
+        # Determine if NegRisk market (heuristic: NegRisk markets have
+        # condition_ids that were routed through the NegRisk adapter)
+        # For now, try standard CTF first, it handles most markets.
+        # If it fails, try NegRisk adapter.
+        result = await polygon_client.redeem_positions(
+            wallet_address=user.wallet_address,
+            private_key=private_key,
+            condition_id=condition_id,
+            is_neg_risk=False,
+        )
+
+        if not result.success and "reverted" in (result.error or "").lower():
+            # Might be a NegRisk market, retry with adapter
+            logger.info(
+                f"Standard redeem failed for {condition_id[:12]}..., "
+                f"trying NegRisk adapter..."
+            )
+            result = await polygon_client.redeem_positions(
+                wallet_address=user.wallet_address,
+                private_key=private_key,
+                condition_id=condition_id,
+                is_neg_risk=True,
+            )
+
+        if result.success:
+            trade.is_redeemed = True
+            trade.redeem_tx_hash = result.tx_hash
+            logger.info(
+                f"✅ Redeemed trade {trade.trade_id} "
+                f"(conditionId={condition_id[:12]}...) "
+                f"tx={result.tx_hash}"
+            )
+            return True
+        else:
+            # Don't block settlement if redeem fails
+            logger.warning(
+                f"Redeem failed for trade {trade.trade_id}: {result.error} "
+                f"(will retry next cycle)"
+            )
+            # Mark settled but not redeemed — will be picked up by redeem_pending
+            return False
+
+    except Exception as e:
+        logger.error(f"Redeem error for trade {trade.trade_id}: {e}", exc_info=True)
+        return False
 
 
 # Keep old name as alias for backward compat with main.py
@@ -151,6 +228,17 @@ async def _notify_settlement(bot, session, trade, won, pnl, payout):
         q = trade.market_question or trade.market_id[:20]
         outcome = trade.market_outcome or "?"
 
+        # Redeem status for live trades
+        redeem_line = ""
+        if not trade.is_paper and won:
+            if trade.is_redeemed and trade.redeem_tx_hash:
+                redeem_line = (
+                    f"\n✅ **USDC récupérés** — "
+                    f"[tx](https://polygonscan.com/tx/{trade.redeem_tx_hash})"
+                )
+            else:
+                redeem_line = "\n⏳ Récupération USDC en cours…"
+
         text = (
             f"{emoji} **MARCHÉ RÉSOLU**{paper}\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -158,7 +246,7 @@ async def _notify_settlement(bot, session, trade, won, pnl, payout):
             f"🏆 Résultat : **{outcome}** → **{result_text}**\n"
             f"💰 Mise : {trade.net_amount_usdc:.2f} USDC\n"
             f"💵 Payout : {payout:.2f} USDC\n"
-            f"📈 P&L : **{pnl:+.2f} USDC**"
+            f"📈 P&L : **{pnl:+.2f} USDC**{redeem_line}"
         )
 
         msg = await bot.send_message(
@@ -178,6 +266,43 @@ async def _notify_settlement(bot, session, trade, won, pnl, payout):
 
     except Exception as e:
         logger.error(f"Settlement notification error: {e}")
+
+
+async def redeem_pending_positions() -> None:
+    """Retry redemption for settled winning trades that failed to redeem.
+
+    Runs every 5 minutes. Picks up trades where is_settled=True,
+    is_redeemed=False, settlement_pnl > 0, and is_paper=False.
+    """
+    try:
+        async with async_session() as session:
+            result = await session.execute(
+                select(Trade).where(
+                    Trade.is_settled == True,  # noqa: E712
+                    Trade.is_redeemed == False,  # noqa: E712
+                    Trade.is_paper == False,  # noqa: E712
+                    Trade.settlement_pnl > 0,
+                )
+            )
+            pending = list(result.scalars().all())
+            if not pending:
+                return
+
+            logger.info(f"Retrying redemption for {len(pending)} pending trade(s)")
+            redeemed = 0
+            for trade in pending:
+                success = await _try_redeem_position(
+                    session, trade, trade.market_id
+                )
+                if success:
+                    redeemed += 1
+
+            if redeemed > 0:
+                await session.commit()
+                logger.info(f"Redeemed {redeemed}/{len(pending)} pending position(s)")
+
+    except Exception as e:
+        logger.error(f"Error in redeem_pending_positions: {e}", exc_info=True)
 
 
 async def health_check() -> None:

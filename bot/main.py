@@ -39,6 +39,7 @@ from bot.services.scheduler import (
     cleanup_expired_otps,
     health_check,
     settle_trades,
+    redeem_pending_positions,
 )
 
 logging.basicConfig(
@@ -100,6 +101,13 @@ def setup_scheduler(monitor: MultiMasterMonitor, bot=None) -> AsyncIOScheduler:
         lambda: settle_trades(bot=bot),
         "interval", minutes=2,
         id="settle_trades",
+    )
+
+    # Retry failed redemptions every 5 minutes
+    scheduler.add_job(
+        redeem_pending_positions,
+        "interval", minutes=5,
+        id="redeem_pending",
     )
 
     # Refresh watched wallets every 60s so new follows are picked up quickly

@@ -25,6 +25,49 @@ CTF_EXCHANGE_ADDRESS = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"
 NEG_RISK_CTF_EXCHANGE_ADDRESS = "0xC5d563A36AE78145C45a50134d48A1215220f80a"
 NEG_RISK_ADAPTER_ADDRESS = "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"
 
+# Gnosis ConditionalTokens Framework (CTF) — used for redemption on Polymarket
+CTF_CONTRACT_ADDRESS = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
+# NegRisk Adapter — used for redemption on NegRisk markets
+# NEG_RISK_ADAPTER_ADDRESS already defined above
+
+CTF_REDEEM_ABI = [
+    {
+        "constant": False,
+        "inputs": [
+            {"name": "collateralToken", "type": "address"},
+            {"name": "parentCollectionId", "type": "bytes32"},
+            {"name": "conditionId", "type": "bytes32"},
+            {"name": "indexSets", "type": "uint256[]"},
+        ],
+        "name": "redeemPositions",
+        "outputs": [],
+        "type": "function",
+    },
+    {
+        "constant": True,
+        "inputs": [
+            {"name": "account", "type": "address"},
+            {"name": "id", "type": "uint256"},
+        ],
+        "name": "balanceOf",
+        "outputs": [{"name": "", "type": "uint256"}],
+        "type": "function",
+    },
+]
+
+NEG_RISK_REDEEM_ABI = [
+    {
+        "constant": False,
+        "inputs": [
+            {"name": "conditionId", "type": "bytes32"},
+            {"name": "indexSets", "type": "uint256[]"},
+        ],
+        "name": "redeemPositions",
+        "outputs": [],
+        "type": "function",
+    },
+]
+
 ERC20_ABI = [
     {
         "constant": True,
@@ -303,6 +346,136 @@ class PolygonClient:
                 return False
 
         return True
+
+    async def redeem_positions(
+        self,
+        wallet_address: str,
+        private_key: str,
+        condition_id: str,
+        is_neg_risk: bool = False,
+        priority_fee_gwei: int = 30,
+    ) -> TransferResult:
+        """Redeem resolved conditional token positions back to USDC.
+
+        Calls `redeemPositions()` on the CTF contract (standard markets)
+        or the NegRisk Adapter contract (NegRisk markets).
+
+        Args:
+            wallet_address: User's wallet (fallback, key-derived is used).
+            private_key: User's decrypted private key.
+            condition_id: The conditionId (bytes32 hex) of the resolved market.
+            is_neg_risk: True if market uses NegRisk (multi-outcome).
+            priority_fee_gwei: Gas priority fee.
+
+        Returns:
+            TransferResult with tx_hash on success.
+        """
+        try:
+            w3 = self._get_web3()
+            from eth_account import Account
+            acct = Account.from_key(private_key)
+            from_addr = w3.to_checksum_address(acct.address)
+
+            # Ensure conditionId is bytes32
+            if condition_id.startswith("0x"):
+                cond_bytes = bytes.fromhex(condition_id[2:])
+            else:
+                cond_bytes = bytes.fromhex(condition_id)
+
+            # indexSets: [1, 2] = redeem both YES(index 0) and NO(index 1)
+            # Binary market: 2 outcomes → indexSet 1 = outcome 0, indexSet 2 = outcome 1
+            index_sets = [1, 2]
+
+            # parentCollectionId: bytes32(0) for root-level markets
+            parent_collection_id = b"\x00" * 32
+
+            _pf_gwei = priority_fee_gwei
+
+            if is_neg_risk:
+                # NegRisk markets use the adapter contract
+                contract = w3.eth.contract(
+                    address=w3.to_checksum_address(NEG_RISK_ADAPTER_ADDRESS),
+                    abi=NEG_RISK_REDEEM_ABI,
+                )
+
+                def _send_redeem():
+                    nonce = w3.eth.get_transaction_count(from_addr)
+                    tx = contract.functions.redeemPositions(
+                        cond_bytes,
+                        index_sets,
+                    ).build_transaction({
+                        "from": from_addr,
+                        "nonce": nonce,
+                        "gas": 300_000,
+                        "maxFeePerGas": w3.eth.gas_price * 2,
+                        "maxPriorityFeePerGas": w3.to_wei(_pf_gwei, "gwei"),
+                        "chainId": 137,
+                    })
+                    signed = w3.eth.account.sign_transaction(tx, private_key)
+                    tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
+                    receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
+                    return tx_hash, receipt
+            else:
+                # Standard markets use the CTF contract directly
+                contract = w3.eth.contract(
+                    address=w3.to_checksum_address(CTF_CONTRACT_ADDRESS),
+                    abi=CTF_REDEEM_ABI,
+                )
+                collateral_token = w3.to_checksum_address(USDC_POLYGON_ADDRESS)
+
+                def _send_redeem():
+                    nonce = w3.eth.get_transaction_count(from_addr)
+                    tx = contract.functions.redeemPositions(
+                        collateral_token,
+                        parent_collection_id,
+                        cond_bytes,
+                        index_sets,
+                    ).build_transaction({
+                        "from": from_addr,
+                        "nonce": nonce,
+                        "gas": 300_000,
+                        "maxFeePerGas": w3.eth.gas_price * 2,
+                        "maxPriorityFeePerGas": w3.to_wei(_pf_gwei, "gwei"),
+                        "chainId": 137,
+                    })
+                    signed = w3.eth.account.sign_transaction(tx, private_key)
+                    tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
+                    receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
+                    return tx_hash, receipt
+
+            try:
+                tx_hash, receipt = await asyncio.wait_for(
+                    asyncio.to_thread(_send_redeem), timeout=90
+                )
+            except asyncio.TimeoutError:
+                logger.error("Redeem timed out after 90s")
+                return TransferResult(
+                    success=False,
+                    error="Redeem timed out (90s)",
+                )
+
+            tx_hex = tx_hash.hex()
+            if receipt["status"] == 1:
+                logger.info(
+                    f"Redeem successful for conditionId={condition_id[:12]}... "
+                    f"wallet={from_addr[:10]}... tx={tx_hex}"
+                )
+                return TransferResult(
+                    success=True, tx_hash=tx_hex, gas_used=receipt["gasUsed"]
+                )
+            else:
+                logger.warning(
+                    f"Redeem reverted for conditionId={condition_id[:12]}... "
+                    f"(may already be redeemed) tx={tx_hex}"
+                )
+                return TransferResult(
+                    success=False, tx_hash=tx_hex,
+                    error="Redeem tx reverted (possibly already redeemed)",
+                )
+
+        except Exception as e:
+            logger.error(f"Redeem failed for {condition_id[:12]}...: {e}")
+            return TransferResult(success=False, error=str(e))
 
     async def transfer_usdc(
         self,

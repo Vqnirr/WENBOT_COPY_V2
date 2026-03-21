@@ -79,6 +79,8 @@ class Trade(Base):
     is_settled: Mapped[bool] = mapped_column(default=False)
     settlement_pnl: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     market_outcome: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    is_redeemed: Mapped[bool] = mapped_column(default=False)
+    redeem_tx_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
 
     # Relationships
     user: Mapped["User"] = relationship("User", back_populates="trades")
