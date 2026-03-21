@@ -1135,6 +1135,8 @@ def get_settings_handler() -> ConversationHandler:
         entry_points=[
             CommandHandler("settings", settings_command),
             CallbackQueryHandler(settings_command, pattern="^menu_settings$"),
+            CallbackQueryHandler(followed_menu, pattern="^set_followed$"),
+            CallbackQueryHandler(follow_add_prompt, pattern="^follow_add$"),
         ],
         states={
             MAIN_MENU: [
