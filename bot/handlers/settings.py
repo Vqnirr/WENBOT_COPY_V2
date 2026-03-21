@@ -1147,7 +1147,7 @@ def get_settings_handler() -> ConversationHandler:
                 CallbackQueryHandler(setting_selected, pattern="^set_"),
             ],
             EDIT_VALUE: [
-                CallbackQueryHandler(setting_selected, pattern="^set_back_main$"),
+                CallbackQueryHandler(setting_selected, pattern="^set_"),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_setting_value),
             ],
             ADD_WALLET: [
