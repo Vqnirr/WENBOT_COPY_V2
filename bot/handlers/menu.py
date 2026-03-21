@@ -107,199 +107,198 @@ def _build_main_menu_content(tg_user, user) -> tuple[str, list]:
 
 async def _enrich_menu_text(session, user, text: str) -> str:
     """Add dynamic info to main menu: balances, trade stats, redeem info."""
-    from bot.models.trade import Trade, TradeStatus, TradeSide
-    from datetime import datetime, timezone, timedelta
-
-    extra_lines: list[str] = []
-
-    # ── 1. Live USDC balance (if wallet configured) ──
-    if user.wallet_address:
-        try:
-            usdc, _ = await polygon_client.get_usdc_balances(user.wallet_address)
-            pol = await polygon_client.get_matic_balance(user.wallet_address)
-            extra_lines.append(
-                f"💵 Solde USDC : **{usdc:.2f}**  •  ⛽ POL : **{pol:.4f}**"
-            )
-        except Exception as e:
-            logger.debug(f"Balance fetch for menu failed: {e}")
-
-    # ── 2. Trade stats summary ──
     try:
-        # Total trades
-        total_result = await session.execute(
-            select(func.count()).where(
-                Trade.user_id == user.id,
-                Trade.status == TradeStatus.FILLED,
-            )
-        )
-        total_trades = total_result.scalar() or 0
+        from bot.models.trade import Trade, TradeStatus, TradeSide
+        from datetime import datetime, timezone, timedelta
 
-        # Today's trades
-        today_start = datetime.now(timezone.utc).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        today_result = await session.execute(
-            select(func.count()).where(
-                Trade.user_id == user.id,
-                Trade.status == TradeStatus.FILLED,
-                Trade.created_at >= today_start,
-            )
-        )
-        today_trades = today_result.scalar() or 0
+        extra_lines: list[str] = []
 
-        # Open positions (filled, not settled)
-        open_result = await session.execute(
-            select(func.count()).where(
-                Trade.user_id == user.id,
-                Trade.status == TradeStatus.FILLED,
-                Trade.side == TradeSide.BUY,
-                Trade.is_settled == False,  # noqa: E712
-            )
-        )
-        open_positions = open_result.scalar() or 0
+        # ── 1. Live USDC balance (if wallet configured) ──
+        if user.wallet_address:
+            try:
+                usdc, _ = await polygon_client.get_usdc_balances(user.wallet_address)
+                pol = await polygon_client.get_matic_balance(user.wallet_address)
+                extra_lines.append(
+                    f"💵 Solde USDC : **{usdc:.2f}**  •  ⛽ POL : **{pol:.4f}**"
+                )
+            except Exception as e:
+                logger.debug(f"Balance fetch for menu failed: {e}")
 
-        # Settled PNL (all time)
-        pnl_result = await session.execute(
-            select(
-                func.count(),
-                func.sum(Trade.settlement_pnl),
-            ).where(
-                Trade.user_id == user.id,
-                Trade.is_settled == True,  # noqa: E712
-            )
-        )
-        pnl_row = pnl_result.one_or_none()
-        settled_count = pnl_row[0] if pnl_row else 0
-        total_pnl = pnl_row[1] if pnl_row and pnl_row[1] else 0.0
-
-        if total_trades > 0:
-            pnl_emoji = "📈" if total_pnl >= 0 else "📉"
-            extra_lines.append(
-                f"\n📊 **Activité de trading**\n"
-                f"   🔄 Trades : **{total_trades}** total"
-                f" ({today_trades} aujourd'hui)\n"
-                f"   📂 Positions ouvertes : **{open_positions}**\n"
-                f"   {pnl_emoji} PNL réalisé : **{total_pnl:+.2f} USDC**"
-                f" ({settled_count} settled)"
-            )
-        else:
-            extra_lines.append(
-                "\n📊 _Aucun trade copié pour l'instant_\n"
-                "   💡 Ajoutez un trader dans ⚙️ Paramètres pour commencer"
-            )
-    except Exception as e:
-        logger.debug(f"Trade stats for menu failed: {e}")
-
-    # ── 3. Last copied trade per followed trader ──
-    us = await get_or_create_settings(session, user)
-    followed = us.followed_wallets or []
-    if followed:
-        last_trades_lines: list[str] = []
-        for wallet in followed:
-            w_short = f"{wallet[:6]}...{wallet[-4:]}"
-            result = await session.execute(
-                select(Trade).where(
+        # ── 2. Trade stats summary ──
+        try:
+            total_result = await session.execute(
+                select(func.count(Trade.id)).where(
                     Trade.user_id == user.id,
-                    Trade.master_wallet == wallet,
                     Trade.status == TradeStatus.FILLED,
-                ).order_by(desc(Trade.created_at)).limit(1)
+                )
             )
-            last = result.scalar_one_or_none()
-            if last and last.created_at:
-                dt = last.created_at.strftime("%d/%m %H:%M")
-                side = "🟢 BUY" if last.side.value == "buy" else "🔴 SELL"
-                q = last.market_question or last.market_id or "?"
-                if len(q) > 30:
-                    q = q[:27] + "..."
-                last_trades_lines.append(
-                    f"  `{w_short}` → {side} {dt}\n"
-                    f"    _{q}_ • {last.net_amount_usdc:.2f}$"
+            total_trades = total_result.scalar() or 0
+
+            today_start = datetime.now(timezone.utc).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            today_result = await session.execute(
+                select(func.count(Trade.id)).where(
+                    Trade.user_id == user.id,
+                    Trade.status == TradeStatus.FILLED,
+                    Trade.created_at >= today_start,
+                )
+            )
+            today_trades = today_result.scalar() or 0
+
+            open_result = await session.execute(
+                select(func.count(Trade.id)).where(
+                    Trade.user_id == user.id,
+                    Trade.status == TradeStatus.FILLED,
+                    Trade.side == TradeSide.BUY,
+                    Trade.is_settled == False,  # noqa: E712
+                )
+            )
+            open_positions = open_result.scalar() or 0
+
+            pnl_result = await session.execute(
+                select(
+                    func.count(Trade.id),
+                    func.sum(Trade.settlement_pnl),
+                ).where(
+                    Trade.user_id == user.id,
+                    Trade.is_settled == True,  # noqa: E712
+                )
+            )
+            pnl_row = pnl_result.one_or_none()
+            settled_count = pnl_row[0] if pnl_row else 0
+            total_pnl = pnl_row[1] if pnl_row and pnl_row[1] else 0.0
+
+            if total_trades > 0:
+                pnl_emoji = "📈" if total_pnl >= 0 else "📉"
+                extra_lines.append(
+                    f"\n📊 **Activité de trading**\n"
+                    f"   🔄 Trades : **{total_trades}** total"
+                    f" ({today_trades} aujourd'hui)\n"
+                    f"   📂 Positions ouvertes : **{open_positions}**\n"
+                    f"   {pnl_emoji} PNL réalisé : **{total_pnl:+.2f} USDC**"
+                    f" ({settled_count} settled)"
                 )
             else:
-                last_trades_lines.append(
-                    f"  `{w_short}` → _Aucun trade copié_"
+                extra_lines.append(
+                    "\n📊 _Aucun trade copié pour l'instant_\n"
+                    "   💡 Ajoutez un trader via ⚙️ Paramètres"
                 )
-        extra_lines.append(
-            "\n📡 **Dernière activité copiée :**\n"
-            + "\n".join(last_trades_lines)
-        )
+        except Exception as e:
+            logger.debug(f"Trade stats for menu failed: {e}")
 
-    # ── 4. Redeem / Claim info ──
-    try:
-        # Pending on-chain redeems (settled + won but not yet redeemed)
-        pending_result = await session.execute(
-            select(Trade).where(
-                Trade.user_id == user.id,
-                Trade.is_settled == True,  # noqa: E712
-                Trade.is_redeemed == False,  # noqa: E712
-                Trade.is_paper == False,  # noqa: E712
-                Trade.settlement_pnl > 0,
-            )
-        )
-        pending_redeems = list(pending_result.scalars().all())
-        if pending_redeems:
-            pending_total = sum(
-                (t.shares or (t.net_amount_usdc / t.price if t.price > 0 else 0))
-                for t in pending_redeems
-            )
-            extra_lines.append(
-                f"\n⏳ **{len(pending_redeems)} position(s) à récupérer**\n"
-                f"   💵 ~{pending_total:.2f} USDC en attente de redeem"
-            )
-
-        # Successfully redeemed recently (last 24h)
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-        redeemed_result = await session.execute(
-            select(func.count(), func.sum(Trade.settlement_pnl)).where(
-                Trade.user_id == user.id,
-                Trade.is_redeemed == True,  # noqa: E712
-                Trade.is_paper == False,  # noqa: E712
-                Trade.executed_at >= cutoff,
-            )
-        )
-        row = redeemed_result.one_or_none()
-        if row and row[0] and row[0] > 0:
-            extra_lines.append(
-                f"✅ **{row[0]} position(s) récupérée(s)** (24h)\n"
-                f"   💰 PNL : {row[1]:+,.2f} USDC"
-            )
-
-        # Check redeemable positions via Polymarket API
-        if user.wallet_address:
-            from bot.services.polymarket import polymarket_client
-            try:
-                positions = await polymarket_client.get_positions_by_address(
-                    user.wallet_address
+        # ── 3. Last copied trade per followed trader ──
+        try:
+            us = await get_or_create_settings(session, user)
+            followed = us.followed_wallets or []
+            if followed:
+                last_trades_lines: list[str] = []
+                for wallet in followed:
+                    w_short = f"{wallet[:6]}...{wallet[-4:]}"
+                    result = await session.execute(
+                        select(Trade).where(
+                            Trade.user_id == user.id,
+                            Trade.master_wallet == wallet,
+                            Trade.status == TradeStatus.FILLED,
+                        ).order_by(desc(Trade.created_at)).limit(1)
+                    )
+                    last = result.scalar_one_or_none()
+                    if last and last.created_at:
+                        dt = last.created_at.strftime("%d/%m %H:%M")
+                        side = "🟢 BUY" if last.side.value == "buy" else "🔴 SELL"
+                        q = last.market_question or last.market_id or "?"
+                        if len(q) > 30:
+                            q = q[:27] + "..."
+                        last_trades_lines.append(
+                            f"  `{w_short}` → {side} {dt}\n"
+                            f"    _{q}_ • {last.net_amount_usdc:.2f}$"
+                        )
+                    else:
+                        last_trades_lines.append(
+                            f"  `{w_short}` → _Aucun trade copié_"
+                        )
+                extra_lines.append(
+                    "\n📡 **Dernière activité copiée :**\n"
+                    + "\n".join(last_trades_lines)
                 )
-                redeemable = [p for p in positions if p.redeemable and p.size > 0]
-                if redeemable:
-                    redeem_value = sum(p.size for p in redeemable)
-                    extra_lines.append(
-                        f"\n🎯 **{len(redeemable)} position(s) résolue(s)** "
-                        f"sur Polymarket\n"
-                        f"   💎 ~{redeem_value:.2f} USDC à claim"
-                    )
+        except Exception as e:
+            logger.debug(f"Last trades for menu failed: {e}")
 
-                # Also show active positions count from API
-                active = [p for p in positions if not p.redeemable and p.size > 0]
-                if active:
-                    total_value = sum(p.current_value for p in active)
-                    total_unrealized = sum(p.cash_pnl for p in active)
-                    pnl_e = "🟢" if total_unrealized >= 0 else "🔴"
-                    extra_lines.append(
-                        f"\n💼 **{len(active)} position(s) active(s)** "
-                        f"sur Polymarket\n"
-                        f"   💰 Valeur : ~{total_value:.2f} USDC  •  "
-                        f"{pnl_e} PNL : {total_unrealized:+.2f}"
+        # ── 4. Redeem / Claim info ──
+        try:
+            pending_result = await session.execute(
+                select(Trade).where(
+                    Trade.user_id == user.id,
+                    Trade.is_settled == True,  # noqa: E712
+                    Trade.is_redeemed == False,  # noqa: E712
+                    Trade.is_paper == False,  # noqa: E712
+                    Trade.settlement_pnl > 0,
+                )
+            )
+            pending_redeems = list(pending_result.scalars().all())
+            if pending_redeems:
+                pending_total = sum(
+                    (t.shares or (t.net_amount_usdc / t.price if t.price > 0 else 0))
+                    for t in pending_redeems
+                )
+                extra_lines.append(
+                    f"\n⏳ **{len(pending_redeems)} position(s) à récupérer**\n"
+                    f"   💵 ~{pending_total:.2f} USDC en attente de redeem"
+                )
+
+            cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+            redeemed_result = await session.execute(
+                select(func.count(Trade.id), func.sum(Trade.settlement_pnl)).where(
+                    Trade.user_id == user.id,
+                    Trade.is_redeemed == True,  # noqa: E712
+                    Trade.is_paper == False,  # noqa: E712
+                    Trade.executed_at >= cutoff,
+                )
+            )
+            row = redeemed_result.one_or_none()
+            if row and row[0] and row[0] > 0:
+                extra_lines.append(
+                    f"✅ **{row[0]} position(s) récupérée(s)** (24h)\n"
+                    f"   💰 PNL : {row[1]:+,.2f} USDC"
+                )
+
+            if user.wallet_address:
+                from bot.services.polymarket import polymarket_client
+                try:
+                    positions = await polymarket_client.get_positions_by_address(
+                        user.wallet_address
                     )
-            except Exception as e:
-                logger.debug(f"Failed to check positions: {e}")
+                    redeemable = [p for p in positions if p.redeemable and p.size > 0]
+                    if redeemable:
+                        redeem_value = sum(p.size for p in redeemable)
+                        extra_lines.append(
+                            f"\n🎯 **{len(redeemable)} position(s) résolue(s)** "
+                            f"sur Polymarket\n"
+                            f"   💎 ~{redeem_value:.2f} USDC à claim"
+                        )
+
+                    active = [p for p in positions if not p.redeemable and p.size > 0]
+                    if active:
+                        total_value = sum(p.current_value for p in active)
+                        total_unrealized = sum(p.cash_pnl for p in active)
+                        pnl_e = "🟢" if total_unrealized >= 0 else "🔴"
+                        extra_lines.append(
+                            f"\n💼 **{len(active)} position(s) active(s)** "
+                            f"sur Polymarket\n"
+                            f"   💰 Valeur : ~{total_value:.2f} USDC  •  "
+                            f"{pnl_e} PNL : {total_unrealized:+.2f}"
+                        )
+                except Exception as e:
+                    logger.debug(f"Failed to check positions: {e}")
+
+        except Exception as e:
+            logger.debug(f"Failed to add redeem info to menu: {e}")
+
+        if extra_lines:
+            text += "\n" + "\n".join(extra_lines) + "\n"
 
     except Exception as e:
-        logger.debug(f"Failed to add redeem info to menu: {e}")
-
-    if extra_lines:
-        text += "\n" + "\n".join(extra_lines) + "\n"
+        logger.error(f"_enrich_menu_text failed: {e}", exc_info=True)
 
     return text
 
