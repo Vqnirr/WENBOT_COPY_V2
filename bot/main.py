@@ -100,8 +100,11 @@ def setup_scheduler(monitor: MultiMasterMonitor, bot=None) -> AsyncIOScheduler:
     )
 
     # Settle resolved trades (paper + live) every 2 minutes
+    async def _settle_trades_job():
+        await settle_trades(bot=bot)
+
     scheduler.add_job(
-        lambda: settle_trades(bot=bot),
+        _settle_trades_job,
         "interval", minutes=2,
         id="settle_trades",
     )

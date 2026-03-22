@@ -79,6 +79,13 @@ async def settle_trades(bot=None) -> None:
                     logger.warning(f"Failed to check resolution for {market_id[:16]}...: {e}")
                     continue
                 checked_count += 1
+
+                # Fallback: if Gamma API doesn't find resolution, check token prices
+                # For short-lived markets (5min), Gamma may not return data
+                if resolution is None:
+                    resolution = await _check_resolution_by_price(
+                        polymarket_client, trades
+                    )
                 if resolution is None:
                     continue  # Market still open
 
@@ -143,6 +150,45 @@ async def settle_trades(bot=None) -> None:
 
     except Exception as e:
         logger.error(f"Error settling trades: {e}", exc_info=True)
+
+
+async def _check_resolution_by_price(polymarket_client, trades: list[Trade]) -> dict | None:
+    """Fallback: check if a market resolved by looking at token prices.
+
+    If a token price is >= 0.95 → winner. If <= 0.05 → loser.
+    Works for short-lived markets (5min BTC Up/Down) where Gamma API
+    may not return resolution data.
+    """
+    for trade in trades:
+        try:
+            price = await polymarket_client.get_price(trade.token_id)
+            if price >= 0.95:
+                # This token won
+                logger.info(
+                    f"Price fallback: token {trade.token_id[:12]}... "
+                    f"price={price:.2f} → resolved as WINNER"
+                )
+                return {
+                    "resolved": True,
+                    "winning_token_id": trade.token_id,
+                    "winning_outcome": "Yes",
+                    "outcome_prices": {},
+                }
+            elif price <= 0.05:
+                # This token lost — winner is the other token
+                logger.info(
+                    f"Price fallback: token {trade.token_id[:12]}... "
+                    f"price={price:.2f} → resolved as LOSER"
+                )
+                return {
+                    "resolved": True,
+                    "winning_token_id": "OTHER",  # Not this token
+                    "winning_outcome": "No",
+                    "outcome_prices": {},
+                }
+        except Exception:
+            continue
+    return None
 
 
 async def _try_redeem_position(session, trade: Trade, condition_id: str) -> bool:

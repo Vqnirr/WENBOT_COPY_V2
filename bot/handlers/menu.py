@@ -648,11 +648,31 @@ async def menu_positions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     text = "\n".join(lines)
 
-    keyboard = [
+    # Show claim button if there are unsettled trades
+    has_unsettled = any(not t.is_settled for t in trades)
+
+    keyboard = []
+    if has_unsettled:
+        keyboard.append([
+            InlineKeyboardButton("💰 Claim résultats", callback_data="claim_positions"),
+        ])
+    keyboard.extend([
         [InlineKeyboardButton("🔄 Rafraîchir", callback_data="menu_positions")],
         [InlineKeyboardButton("🏠 Menu principal", callback_data="menu_back")],
-    ]
+    ])
     await _safe_edit(query, text, reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def claim_positions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Manually trigger settlement check for all unsettled trades."""
+    query = update.callback_query
+    await query.answer("⏳ Vérification des résultats...")
+
+    from bot.services.scheduler import settle_trades
+    await settle_trades(bot=context.bot)
+
+    # Refresh positions view
+    await menu_positions(update, context)
 
 
 # ── History ──────────────────────────────────────────
@@ -4089,6 +4109,7 @@ def get_menu_handlers() -> list:
     return [
         CallbackQueryHandler(menu_balance, pattern="^menu_balance$"),
         CallbackQueryHandler(menu_positions, pattern="^menu_positions$"),
+        CallbackQueryHandler(claim_positions, pattern="^claim_positions$"),
         CallbackQueryHandler(menu_deposit, pattern="^menu_deposit$"),
         CallbackQueryHandler(menu_withdraw, pattern="^menu_withdraw$"),
         CallbackQueryHandler(menu_traders, pattern="^menu_traders$"),
