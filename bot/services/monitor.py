@@ -260,15 +260,18 @@ class MultiMasterMonitor:
     # ── L3: Position polling loop (safety net) ──────────────────
 
     async def _poll_loop(self) -> None:
-        """L3: Position diff polling — backup for anything else might miss."""
+        """L3: Position diff polling — SILENT safety net.
+
+        Only logs when it actually catches something L1/L4 missed.
+        Runs every 60s by default. Not the primary detection method.
+        """
         # Initial snapshot for all wallets
         await self._snapshot_all(initial=True)
 
         while self._is_running:
             try:
-                # OPTIMIZATION: Don't burn API calls if no wallets watched
                 if not self._wallet_states:
-                    await asyncio.sleep(30)
+                    await asyncio.sleep(60)
                     continue
 
                 interval = (
@@ -279,21 +282,21 @@ class MultiMasterMonitor:
                 await asyncio.sleep(interval)
                 await self._check_all_wallets(source="poll")
 
-                # Reset circuit breaker on success
+                # Reset circuit breaker on success (silent)
                 if self._consecutive_errors > 0:
-                    logger.info(
-                        f"Monitor recovered after {self._consecutive_errors} errors"
+                    logger.debug(
+                        f"L3 recovered after {self._consecutive_errors} errors"
                     )
                 self._consecutive_errors = 0
                 if self._degraded_mode:
                     self._degraded_mode = False
-                    logger.info("Monitor exiting degraded mode")
+                    logger.info("L3 exiting degraded mode")
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 self._consecutive_errors += 1
-                logger.error(
-                    f"Monitor L3 poll error ({self._consecutive_errors}/"
+                logger.debug(
+                    f"L3 poll error ({self._consecutive_errors}/"
                     f"{self._CB_ERROR_THRESHOLD}): {e}"
                 )
                 if (
@@ -302,7 +305,7 @@ class MultiMasterMonitor:
                 ):
                     self._degraded_mode = True
                     logger.warning(
-                        f"Monitor entering DEGRADED mode after "
+                        f"L3 entering DEGRADED mode after "
                         f"{self._consecutive_errors} errors."
                     )
                 await asyncio.sleep(5)
@@ -530,7 +533,10 @@ class MultiMasterMonitor:
                 old_pos = known[token_id]
                 size_delta = pos.size - old_pos.size
                 if size_delta >= MIN_SIGNAL_SIZE:
-                    logger.info(
+                    # L3 poll logs are debug (silent safety net)
+                    # L1/L2 signals log at info level
+                    log_fn = logger.debug if source == "poll" else logger.info
+                    log_fn(
                         f"[{wallet[:10]}...] Position increase: "
                         f"{old_pos.size:.4f} -> {pos.size:.4f} (+{size_delta:.4f}) "
                         f"[{source}]"
@@ -634,13 +640,22 @@ class MultiMasterMonitor:
         else:
             self._poll_signals += 1
 
-        logger.info(
-            f"🚨 Signal [{signal.detection_source}] "
-            f"[{signal.master_wallet[:10]}...]: "
-            f"{signal.side} {signal.size:.4f} shares "
-            f"of {signal.token_id[:12]}... @ {signal.price:.4f} "
-            f"— {signal.market_question[:50]}"
-        )
+        # L3 poll signals are notable — it means L1/L4 missed something
+        if signal.detection_source == "poll":
+            logger.warning(
+                f"🛡️ L3 SAFETY NET catch [{signal.master_wallet[:10]}...]: "
+                f"{signal.side} {signal.size:.4f} shares "
+                f"of {signal.token_id[:12]}... @ {signal.price:.4f} "
+                f"— {signal.market_question[:50]}"
+            )
+        else:
+            logger.info(
+                f"🚨 Signal [{signal.detection_source}] "
+                f"[{signal.master_wallet[:10]}...]: "
+                f"{signal.side} {signal.size:.4f} shares "
+                f"of {signal.token_id[:12]}... @ {signal.price:.4f} "
+                f"— {signal.market_question[:50]}"
+            )
         if self._on_signal:
             try:
                 await self._on_signal(signal)

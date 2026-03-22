@@ -128,23 +128,22 @@ async def _analyze_trader_markets(wallet_address: str) -> dict:
 
         result["total_subscribed"] = len(token_ids)
 
-        # Subscribe to all tokens immediately on CLOB WS
+        # Subscribe to all tokens immediately via L4's live subscription
+        # (calls _on_new_token → instant CLOB WS subscribe, no 60s wait)
         if token_ids:
             try:
-                from bot.services.clob_ws_monitor import ClobWsMonitor
-                # Access the running clob_ws_monitor instance — we store it in module scope
-                # For now, we'll trigger a refresh via the global subscription sync
-                # by storing the tokens in a shared location
                 import bot.services.monitor as monitor_mod
-                if hasattr(monitor_mod, "_pending_subscriptions"):
-                    monitor_mod._pending_subscriptions.update(token_ids)
-                else:
-                    monitor_mod._pending_subscriptions = token_ids.copy()
+                # Find the running monitor instance to use its live subscribe
+                for obj in vars(monitor_mod).values():
+                    if isinstance(obj, monitor_mod.MultiMasterMonitor):
+                        for tid in token_ids:
+                            obj._live_subscribe_token(tid)
+                        break
                 logger.info(
-                    f"Trader analysis: {len(token_ids)} tokens queued for L1 subscription"
+                    f"Trader analysis: {len(token_ids)} tokens live-subscribed to L1"
                 )
             except Exception as e:
-                logger.warning(f"Failed to queue subscriptions: {e}")
+                logger.warning(f"Failed to live-subscribe tokens: {e}")
 
     except Exception as e:
         logger.error(f"Trader analysis failed for {wallet_address[:10]}...: {e}")
