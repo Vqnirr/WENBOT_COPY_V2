@@ -59,6 +59,7 @@ class Activity:
     price: float
     tx_hash: str
     slug: str
+    token_id: str = ""  # asset/token_id from the API
 
 
 @dataclass
@@ -308,6 +309,7 @@ class PolymarketClient:
                     price=float(a.get("price", 0)),
                     tx_hash=a.get("transactionHash", ""),
                     slug=a.get("slug", ""),
+                    token_id=str(a.get("asset", "")),
                 ))
             return activities
 
@@ -371,6 +373,7 @@ class PolymarketClient:
                     price=float(a.get("price", 0)),
                     tx_hash=a.get("transactionHash", ""),
                     slug=a.get("slug", ""),
+                    token_id=str(a.get("asset", "")),
                 ))
 
             all_activities.extend(page_activities)

@@ -1,6 +1,6 @@
 """Multi-master position monitor — V2 SPEED-OPTIMIZED.
 
-Architecture (3 layers, fastest wins):
+Architecture (4 layers, fastest wins):
     L1 — CLOB WebSocket (0 bloc):
          Detects trades BEFORE on-chain settlement.
          CLOB WS says "trade on token X" → we check ALL wallets that hold X.
@@ -11,16 +11,24 @@ Architecture (3 layers, fastest wins):
          Knows WHO traded (maker/taker address) → check only that wallet.
          Latency: ~2.5-3.5s total.
 
-    L3 — Fast polling (2s):
-         Safety net. Polls ALL wallets every 2s.
+    L3 — Fast polling positions (configurable):
+         Safety net. Polls ALL wallets every N seconds.
          Catches anything L1/L2 missed (WS reconnect, etc.)
 
-All 3 layers run in parallel. The fastest one to detect a trade wins.
+    L4 — Activity polling (1s):
+         Polls /activity endpoint for each wallet every second.
+         Detects trades DIRECTLY (not via position diffs).
+         Most reliable for fast-resolving markets (5-min BTC, etc.)
+         because it catches trades even if the position opens and closes
+         between two L3 position polls.
+
+All layers run in parallel. The fastest one to detect a trade wins.
 Duplicate signals are deduplicated via the _recent_signals set.
 """
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Optional, Callable, Awaitable
 
@@ -29,7 +37,10 @@ from bot.services.polymarket import polymarket_client, Position
 logger = logging.getLogger(__name__)
 
 # Ignore new positions smaller than this (in shares) to avoid dust
-MIN_SIGNAL_SIZE = 0.5
+MIN_SIGNAL_SIZE = 0.01
+
+# Minimum USDC value for activity-based detection
+MIN_ACTIVITY_USDC = 0.10
 
 
 @dataclass
@@ -45,7 +56,7 @@ class TradeSignal:
     master_pnl_pct: float = 0.0
     market_question: str = ""
     # V2: source of detection
-    detection_source: str = "poll"  # "blockchain" or "poll"
+    detection_source: str = "poll"  # "blockchain", "poll", "activity", "clob_ws"
 
 
 @dataclass
@@ -53,14 +64,17 @@ class WalletState:
     """Tracks a single wallet's known positions."""
     positions: dict[str, Position] = field(default_factory=dict)
     initialized: bool = False
+    # L4: last activity timestamp (unix seconds) for activity-based detection
+    last_activity_ts: int = 0
 
 
 class MultiMasterMonitor:
-    """3-layer hybrid monitor: CLOB WS + blockchain events + fast polling.
+    """4-layer hybrid monitor: CLOB WS + blockchain events + position poll + activity poll.
 
-    L1 (CLOB WS):  on_clob_trade(token_id) → check wallets holding that token
-    L2 (Blockchain): check_single_wallet(wallet) → check specific wallet
-    L3 (Polling):    every 2s → check all wallets
+    L1 (CLOB WS):    on_clob_trade(token_id) → check wallets holding that token
+    L2 (Blockchain):  check_single_wallet(wallet) → check specific wallet
+    L3 (Positions):   every Ns → diff positions for all wallets
+    L4 (Activity):    every 1s → check /activity for new trades (most reliable)
     """
 
     # Circuit breaker constants
@@ -72,7 +86,7 @@ class MultiMasterMonitor:
 
     def __init__(
         self,
-        poll_interval: int = 2,  # L3: fast polling (2s = Polygon block time)
+        poll_interval: int = 2,  # L3: position polling interval
         on_signal: Optional[Callable[[TradeSignal], Awaitable[None]]] = None,
     ):
         self._poll_interval = poll_interval
@@ -80,6 +94,7 @@ class MultiMasterMonitor:
         self._wallet_states: dict[str, WalletState] = {}
         self._is_running = False
         self._task: Optional[asyncio.Task] = None
+        self._activity_task: Optional[asyncio.Task] = None
         # Circuit breaker state
         self._consecutive_errors = 0
         self._degraded_mode = False
@@ -93,6 +108,7 @@ class MultiMasterMonitor:
         self._clob_signals = 0
         self._blockchain_signals = 0
         self._poll_signals = 0
+        self._activity_signals = 0
         self._dedup_count = 0
 
     async def start(self) -> None:
@@ -104,25 +120,31 @@ class MultiMasterMonitor:
         self._is_running = True
         await self.refresh_watched_wallets()
         self._task = asyncio.create_task(self._poll_loop())
+        # L4: Start activity polling loop
+        self._activity_task = asyncio.create_task(self._activity_poll_loop())
         logger.info(
             f"Multi-master monitor V2 started "
-            f"(poll_interval: {self._poll_interval}s [fast backup], "
+            f"(L3 poll: {self._poll_interval}s, L4 activity: 1s, "
             f"wallets: {len(self._wallet_states)})"
         )
 
     async def stop(self) -> None:
         """Stop monitoring."""
         self._is_running = False
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        for task in [self._task, self._activity_task]:
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         logger.info(
             f"Monitor V2 stopped — "
+            f"activity signals: {self._activity_signals}, "
+            f"poll signals: {self._poll_signals}, "
             f"blockchain signals: {self._blockchain_signals}, "
-            f"poll signals: {self._poll_signals}"
+            f"clob signals: {self._clob_signals}, "
+            f"dedup: {self._dedup_count}"
         )
 
     async def refresh_watched_wallets(self) -> None:
@@ -233,13 +255,10 @@ class MultiMasterMonitor:
             return
         await self._check_all_wallets(source="fast")
 
-    # ── Polling loop (safety net) ──────────────────────────────
+    # ── L3: Position polling loop (safety net) ──────────────────
 
     async def _poll_loop(self) -> None:
-        """Fast polling loop — backup for anything blockchain might miss.
-
-        OPTIMIZATION: Sleeps longer (30s) when 0 wallets are watched to save API quota.
-        """
+        """L3: Position diff polling — backup for anything else might miss."""
         # Initial snapshot for all wallets
         await self._snapshot_all(initial=True)
 
@@ -272,7 +291,7 @@ class MultiMasterMonitor:
             except Exception as e:
                 self._consecutive_errors += 1
                 logger.error(
-                    f"Monitor poll error ({self._consecutive_errors}/"
+                    f"Monitor L3 poll error ({self._consecutive_errors}/"
                     f"{self._CB_ERROR_THRESHOLD}): {e}"
                 )
                 if (
@@ -285,6 +304,158 @@ class MultiMasterMonitor:
                         f"{self._consecutive_errors} errors."
                     )
                 await asyncio.sleep(5)
+
+    # ── L4: Activity polling loop (most reliable) ───────────────
+
+    async def _activity_poll_loop(self) -> None:
+        """L4: Poll /activity endpoint for each wallet every 1s.
+
+        This is the most reliable detection method for fast-resolving markets
+        because it checks actual trade events, not position snapshots.
+        Even if a position opens and closes between two L3 polls, L4 catches it.
+        """
+        # Initialize last_activity_ts for all wallets
+        await self._init_activity_timestamps()
+
+        while self._is_running:
+            try:
+                if not self._wallet_states:
+                    await asyncio.sleep(10)
+                    continue
+
+                await asyncio.sleep(1)  # L4: 1 second interval
+
+                # Check all wallets for new activity in parallel
+                wallets = list(self._wallet_states.keys())
+                tasks = [self._check_wallet_activity(w) for w in wallets]
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Monitor L4 activity poll error: {e}")
+                await asyncio.sleep(3)
+
+    async def _init_activity_timestamps(self) -> None:
+        """Initialize last_activity_ts for all wallets from recent activity."""
+        for wallet, state in self._wallet_states.items():
+            try:
+                activities = await polymarket_client.get_activity_by_address(
+                    wallet, limit=1
+                )
+                if activities:
+                    state.last_activity_ts = activities[0].timestamp
+                    logger.info(
+                        f"L4 init {wallet[:10]}...: last_activity_ts={state.last_activity_ts}"
+                    )
+                else:
+                    state.last_activity_ts = int(time.time())
+            except Exception as e:
+                logger.warning(f"L4 init failed for {wallet[:10]}...: {e}")
+                state.last_activity_ts = int(time.time())
+
+    async def _check_wallet_activity(self, wallet: str) -> None:
+        """L4: Check /activity endpoint for new trades on this wallet."""
+        state = self._wallet_states.get(wallet)
+        if state is None:
+            return
+
+        try:
+            # Fetch activity since last check
+            activities = await polymarket_client.get_activity_by_address(
+                wallet,
+                limit=20,
+                start=state.last_activity_ts,
+            )
+
+            if not activities:
+                return
+
+            # Process new activities (newest first, so iterate in reverse for chronological)
+            new_count = 0
+            for act in reversed(activities):
+                # Skip if we've already seen this timestamp
+                if act.timestamp <= state.last_activity_ts:
+                    continue
+
+                # Skip dust trades
+                if act.usdc_size < MIN_ACTIVITY_USDC:
+                    continue
+
+                new_count += 1
+
+                # Use token_id directly from activity API (asset field)
+                token_id = act.token_id or await self._resolve_token_id(act.market_id, act.outcome)
+
+                signal = TradeSignal(
+                    master_wallet=wallet,
+                    market_id=act.market_id,
+                    token_id=token_id or act.market_id,  # fallback to market_id
+                    outcome=act.outcome,
+                    side=act.side.upper(),
+                    size=act.size,
+                    price=act.price,
+                    market_question=act.title,
+                    detection_source="activity",
+                )
+
+                logger.info(
+                    f"L4 Activity [{wallet[:10]}...]: "
+                    f"{act.side} {act.size:.2f} shares @ ${act.price:.4f} "
+                    f"({act.usdc_size:.2f} USDC) — {act.title[:50]}"
+                )
+
+                await self._emit_signal(signal)
+
+            # Update last seen timestamp
+            if activities:
+                max_ts = max(a.timestamp for a in activities)
+                if max_ts > state.last_activity_ts:
+                    state.last_activity_ts = max_ts
+
+            if new_count:
+                logger.info(
+                    f"L4: {new_count} new trade(s) detected for {wallet[:10]}..."
+                )
+
+        except Exception as e:
+            logger.debug(f"L4 activity check failed for {wallet[:10]}...: {e}")
+
+    async def _resolve_token_id(self, market_id: str, outcome: str) -> Optional[str]:
+        """Resolve market_id + outcome to a token_id via market info or CLOB API."""
+        try:
+            # Try cached market info first
+            market = await polymarket_client.get_market_by_condition_id(market_id)
+            if market and market.tokens:
+                for token in market.tokens:
+                    if isinstance(token, dict):
+                        tok_outcome = token.get("outcome", "").lower()
+                        if tok_outcome == outcome.lower():
+                            return token.get("token_id", "")
+                    elif hasattr(token, "outcome"):
+                        if token.outcome.lower() == outcome.lower():
+                            return token.token_id
+        except Exception:
+            pass
+
+        # Fallback: try CLOB API directly
+        try:
+            http = await polymarket_client._get_http()
+            resp = await http.get(
+                f"https://clob.polymarket.com/markets/{market_id}"
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                tokens = data.get("tokens", [])
+                for t in tokens:
+                    if t.get("outcome", "").lower() == outcome.lower():
+                        return t.get("token_id", "")
+        except Exception:
+            pass
+
+        return None
+
+    # ── L3: Position snapshot and diff ──────────────────────────
 
     async def _snapshot_all(self, initial: bool = False) -> None:
         """Fetch positions for all watched wallets."""
@@ -354,7 +525,7 @@ class MultiMasterMonitor:
                 if size_delta >= MIN_SIGNAL_SIZE:
                     logger.info(
                         f"[{wallet[:10]}...] Position increase: "
-                        f"{old_pos.size:.2f} -> {pos.size:.2f} (+{size_delta:.2f}) "
+                        f"{old_pos.size:.4f} -> {pos.size:.4f} (+{size_delta:.4f}) "
                         f"[{source}]"
                     )
                     signal = TradeSignal(
@@ -423,11 +594,9 @@ class MultiMasterMonitor:
     async def _emit_signal(self, signal: TradeSignal) -> None:
         """Emit a trade signal with deduplication.
 
-        The 3 detection layers may detect the same trade. We deduplicate
+        The 4 detection layers may detect the same trade. We deduplicate
         by (wallet, token_id, side) within a 10-second window.
         """
-        import time
-
         dedup_key = (signal.master_wallet, signal.token_id, signal.side)
         now = time.monotonic()
 
@@ -453,14 +622,17 @@ class MultiMasterMonitor:
             self._clob_signals += 1
         elif signal.detection_source == "blockchain":
             self._blockchain_signals += 1
+        elif signal.detection_source == "activity":
+            self._activity_signals += 1
         else:
             self._poll_signals += 1
 
         logger.info(
-            f"Signal [{signal.detection_source}] "
+            f"🚨 Signal [{signal.detection_source}] "
             f"[{signal.master_wallet[:10]}...]: "
-            f"{signal.side} {signal.size:.2f} shares "
-            f"of {signal.token_id[:12]}... @ {signal.price:.4f}"
+            f"{signal.side} {signal.size:.4f} shares "
+            f"of {signal.token_id[:12]}... @ {signal.price:.4f} "
+            f"— {signal.market_question[:50]}"
         )
         if self._on_signal:
             try:
