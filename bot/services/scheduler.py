@@ -153,41 +153,87 @@ async def settle_trades(bot=None) -> None:
 
 
 async def _check_resolution_by_price(polymarket_client, trades: list[Trade]) -> dict | None:
-    """Fallback: check if a market resolved by looking at token prices.
+    """Fallback: check if a market resolved by looking at master trader's positions.
 
-    If a token price is >= 0.95 → winner. If <= 0.05 → loser.
-    Works for short-lived markets (5min BTC Up/Down) where Gamma API
-    may not return resolution data.
+    Uses the Data API positions endpoint to check if the master's position
+    on this token is redeemable or has a resolved price (1.0 or 0.0).
+    This works even for short-lived markets where the orderbook is empty.
     """
-    for trade in trades:
+    # Get unique master wallets from trades
+    master_wallets = set()
+    for t in trades:
+        if t.master_wallet:
+            master_wallets.add(t.master_wallet)
+
+    # Check master's positions for resolution data
+    for wallet in master_wallets:
         try:
-            price = await polymarket_client.get_price(trade.token_id)
-            if price >= 0.95:
-                # This token won
-                logger.info(
-                    f"Price fallback: token {trade.token_id[:12]}... "
-                    f"price={price:.2f} → resolved as WINNER"
-                )
-                return {
-                    "resolved": True,
-                    "winning_token_id": trade.token_id,
-                    "winning_outcome": "Yes",
-                    "outcome_prices": {},
-                }
-            elif price <= 0.05:
-                # This token lost — winner is the other token
-                logger.info(
-                    f"Price fallback: token {trade.token_id[:12]}... "
-                    f"price={price:.2f} → resolved as LOSER"
-                )
-                return {
-                    "resolved": True,
-                    "winning_token_id": "OTHER",  # Not this token
-                    "winning_outcome": "No",
-                    "outcome_prices": {},
-                }
-        except Exception:
+            positions = await polymarket_client.get_positions_by_address(wallet)
+            if not positions:
+                continue
+
+            # Build token_id → position lookup
+            pos_by_token = {p.token_id: p for p in positions}
+
+            for trade in trades:
+                pos = pos_by_token.get(trade.token_id)
+                if not pos:
+                    continue
+
+                # If position is redeemable → market resolved
+                if pos.redeemable:
+                    # curPrice ~1.0 = winner, ~0.0 = loser
+                    if pos.current_price >= 0.90:
+                        logger.info(
+                            f"Master position fallback: {trade.token_id[:12]}... "
+                            f"redeemable=True, price={pos.current_price:.2f} → WINNER"
+                        )
+                        return {
+                            "resolved": True,
+                            "winning_token_id": trade.token_id,
+                            "winning_outcome": pos.outcome or "Yes",
+                            "outcome_prices": {},
+                        }
+                    else:
+                        logger.info(
+                            f"Master position fallback: {trade.token_id[:12]}... "
+                            f"redeemable=True, price={pos.current_price:.2f} → LOSER"
+                        )
+                        return {
+                            "resolved": True,
+                            "winning_token_id": "OTHER",
+                            "winning_outcome": "No",
+                            "outcome_prices": {},
+                        }
+
+                # Also check if curPrice is definitively 0 or 1
+                if pos.current_price >= 0.99:
+                    logger.info(
+                        f"Master position fallback: {trade.token_id[:12]}... "
+                        f"price={pos.current_price:.2f} → WINNER"
+                    )
+                    return {
+                        "resolved": True,
+                        "winning_token_id": trade.token_id,
+                        "winning_outcome": pos.outcome or "Yes",
+                        "outcome_prices": {},
+                    }
+                elif pos.current_price <= 0.01 and pos.size > 0:
+                    logger.info(
+                        f"Master position fallback: {trade.token_id[:12]}... "
+                        f"price={pos.current_price:.2f} → LOSER"
+                    )
+                    return {
+                        "resolved": True,
+                        "winning_token_id": "OTHER",
+                        "winning_outcome": "No",
+                        "outcome_prices": {},
+                    }
+
+        except Exception as e:
+            logger.warning(f"Master position fallback failed for {wallet[:10]}...: {e}")
             continue
+
     return None
 
 
