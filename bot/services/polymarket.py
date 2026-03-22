@@ -626,20 +626,22 @@ class PolymarketClient:
         token_id: str,
         side: str,
         amount_usdc: float,
+        fallback_fak: bool = True,
     ) -> OrderResult:
-        """Place a market (FOK) order — fill immediately at best price.
+        """Place a market order: FOK first, then FAK fallback if rejected.
 
-        C4 FIX: FOK orders are atomic — do NOT retry on order rejection
-        (would create duplicate orders). Only retry on network errors
-        (timeout, connection error, 5xx).
+        FOK (Fill or Kill) = tout ou rien, exécution immédiate.
+        FAK (Fill and Kill) = prend ce qui est dispo, kill le reste.
+
+        Only retries on network errors (timeout, connection error, 5xx).
         """
         import httpx
+        from py_clob_client.clob_types import MarketOrderArgs, OrderType
 
+        # ── Step 1: Try FOK (all or nothing) ──
         last_err: Optional[str] = None
         for attempt in range(MAX_RETRIES + 1):
             try:
-                from py_clob_client.clob_types import MarketOrderArgs, OrderType
-
                 client = self.create_user_client(private_key)
 
                 order_args = MarketOrderArgs(
@@ -652,6 +654,7 @@ class PolymarketClient:
                 result = client.post_order(signed_order, order_type=OrderType.FOK)
 
                 if result and result.get("orderID"):
+                    logger.info(f"FOK order filled: {result['orderID']}")
                     return OrderResult(
                         success=True,
                         order_id=result["orderID"],
@@ -659,29 +662,60 @@ class PolymarketClient:
                         avg_price=float(result.get("avgPrice", 0)),
                     )
                 else:
-                    # C4 FIX: FOK rejected by exchange → do NOT retry
                     error_msg = result.get("errorMsg", "Order not filled") if result else "No response"
-                    logger.warning(f"FOK order rejected (no retry): {error_msg}")
-                    return OrderResult(success=False, error=error_msg)
+                    logger.warning(f"FOK rejected: {error_msg}")
+                    # Don't return yet — try FAK fallback below
+                    last_err = error_msg
+                    break  # Exit retry loop, proceed to FAK
 
             except (httpx.TimeoutException, httpx.ConnectError, ConnectionError, TimeoutError) as e:
-                # Network error → safe to retry (order may not have reached exchange)
                 last_err = str(e)
                 if attempt < MAX_RETRIES:
-                    logger.warning(
-                        f"Retry {attempt + 1}/{MAX_RETRIES} market order (network): {e}"
-                    )
+                    logger.warning(f"Retry {attempt + 1}/{MAX_RETRIES} FOK (network): {e}")
                     await asyncio.sleep(RETRY_BACKOFF_S * (attempt + 1))
                     continue
-                logger.error(f"Failed to place market order after retries: {e}")
+                logger.error(f"FOK failed after retries: {e}")
                 return OrderResult(success=False, error=str(e))
 
             except Exception as e:
-                # Unknown error → do NOT retry FOK (could cause duplicates)
-                logger.error(f"FOK order error (no retry): {e}")
-                return OrderResult(success=False, error=str(e))
+                logger.error(f"FOK error (no retry): {e}")
+                last_err = str(e)
+                break  # Try FAK
 
-        return OrderResult(success=False, error=last_err or "Max retries exceeded")
+        # ── Step 2: FAK fallback (partial fill accepted) ──
+        if not fallback_fak:
+            return OrderResult(success=False, error=f"FOK rejected: {last_err}")
+
+        logger.info(f"FOK failed, trying FAK fallback for {amount_usdc:.2f} USDC...")
+        try:
+            client = self.create_user_client(private_key)
+
+            order_args = MarketOrderArgs(
+                token_id=token_id,
+                amount=amount_usdc,
+                side=side,
+            )
+
+            signed_order = client.create_market_order(order_args)
+            result = client.post_order(signed_order, order_type=OrderType.FAK)
+
+            if result and result.get("orderID"):
+                filled = float(result.get("filledSize", 0))
+                logger.info(f"FAK order filled: {result['orderID']} ({filled} shares)")
+                return OrderResult(
+                    success=True,
+                    order_id=result["orderID"],
+                    filled_size=filled,
+                    avg_price=float(result.get("avgPrice", 0)),
+                )
+            else:
+                error_msg = result.get("errorMsg", "FAK not filled") if result else "No response"
+                logger.warning(f"FAK also rejected: {error_msg}")
+                return OrderResult(success=False, error=f"FOK+FAK rejected: {error_msg}")
+
+        except Exception as e:
+            logger.error(f"FAK fallback error: {e}")
+            return OrderResult(success=False, error=f"FOK rejected, FAK error: {e}")
 
     async def cancel_order(self, private_key: str, order_id: str) -> bool:
         """Cancel an open order."""

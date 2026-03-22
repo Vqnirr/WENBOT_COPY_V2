@@ -309,6 +309,35 @@ class CopyTradeEngine:
                     )
                     return
 
+                # ── Slippage check ──
+                max_slip = getattr(user_settings, 'max_slippage_cents', 5.0)
+                if max_slip and max_slip > 0 and signal.price > 0:
+                    try:
+                        current_price = await polymarket_client.get_price(
+                            signal.token_id, signal.side
+                        )
+                        slip = abs(current_price - signal.price)
+                        slip_limit = max_slip / 100.0
+                        if slip > slip_limit:
+                            logger.warning(
+                                f"[{tg_id}] ⛔ Slippage too high: "
+                                f"master={signal.price:.2f} current={current_price:.2f} "
+                                f"diff={slip:.3f} > limit={slip_limit:.3f}"
+                            )
+                            await self._notify_error(
+                                user, signal,
+                                f"⛔ Trade bloqué — prix trop éloigné.\n"
+                                f"Prix master : {signal.price:.2f}\n"
+                                f"Prix actuel : {current_price:.2f}\n"
+                                f"Écart : {slip*100:.1f}¢ > limite {max_slip:.0f}¢",
+                            )
+                            return
+                        logger.debug(
+                            f"[{tg_id}] Slippage OK: {slip*100:.1f}¢ <= {max_slip:.0f}¢"
+                        )
+                    except Exception as e:
+                        logger.warning(f"[{tg_id}] Slippage check failed, proceeding: {e}")
+
                 # ══════════════════════════════════════════════
                 # SPEED PATH: Execute order FIRST, record DB AFTER
                 # Order of ops: 1) CLOB order  2) fire-and-forget fee+DB+notif

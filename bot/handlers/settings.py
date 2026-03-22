@@ -164,6 +164,7 @@ SETTING_LABELS = {
     "take_profit_pct": ("🎯 Take-profit global", "%"),
     "max_trade_usdc": ("✅ Mise max", "USDC"),
     "min_trade_usdc": ("❌ Mise min", "USDC"),
+    "max_slippage_cents": ("📏 Slippage max", "centimes"),
     "copy_delay_seconds": ("⏱️ Délai de copie", "s"),
     "manual_confirmation": ("🔔 Confirmation manuelle", ""),
     "confirmation_threshold_usdc": ("🔔 Seuil confirmation", "USDC"),
@@ -267,6 +268,21 @@ SETTING_DESCRIPTIONS = {
         "→ Calcul = 500 USDC, mais plafond = 100 USDC\n\n"
         "📊 Valeurs possibles : **0.1 — 100 000 USDC**\n\n"
         "Envoyez le nouveau plafond en USDC :"
+    ),
+    "max_slippage_cents": (
+        "📏 **Slippage maximum (centimes)**\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "Écart de prix maximum accepté entre le prix du master "
+        "et le prix actuel du marché.\n\n"
+        "**Comment ça marche :**\n"
+        "Quand le master achète à 0.55, si le prix actuel est "
+        "monté à 0.62 (+7¢), le trade est bloqué car trop cher.\n\n"
+        "**Exemples :**\n"
+        "• 5¢ = bloque si le prix a bougé de plus de 5 centimes\n"
+        "• 10¢ = plus tolérant, accepte des écarts plus grands\n"
+        "• 3¢ = très strict, très peu de slippage accepté\n\n"
+        "📊 Valeurs possibles : **1 — 50 centimes**\n\n"
+        "Envoyez le slippage max en centimes :"
     ),
     "min_trade_usdc": (
         "❌ **Mise minimale par trade**\n"
@@ -534,6 +550,7 @@ async def setting_selected(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             user = await get_user_by_telegram_id(session, query.from_user.id)
             us = await get_or_create_settings(session, user)
 
+        slip = getattr(us, 'max_slippage_cents', 5.0)
         keyboard = [
             [InlineKeyboardButton(
                 f"✅ Mise max : {us.max_trade_usdc:.2f} USDC",
@@ -543,17 +560,23 @@ async def setting_selected(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 f"❌ Mise min : {us.min_trade_usdc:.2f} USDC",
                 callback_data="set_min_trade_usdc",
             )],
+            [InlineKeyboardButton(
+                f"📏 Slippage max : {slip:.0f}¢",
+                callback_data="set_max_slippage_cents",
+            )],
             [InlineKeyboardButton("⬅️ Retour", callback_data="set_back_main")],
         ]
         await query.edit_message_text(
-            "📏 **Bornes de mise par trade**\n"
+            "📏 **Bornes & protections**\n"
             "━━━━━━━━━━━━━━━━━━━━\n\n"
             "Ces limites s'appliquent quel que soit le mode de sizing.\n"
             "Elles servent de garde-fou pour protéger votre capital.\n\n"
             f"• **Mise max** : plafond à **{us.max_trade_usdc:.2f} USDC**\n"
             "  → Aucun trade ne dépassera ce montant\n\n"
             f"• **Mise min** : plancher à **{us.min_trade_usdc:.2f} USDC**\n"
-            "  → Les trades trop petits seront ignorés",
+            "  → Les trades trop petits seront ignorés\n\n"
+            f"• **Slippage max** : **{slip:.0f} centimes**\n"
+            "  → Si le prix a bougé de plus de X¢ vs le master, trade bloqué",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
@@ -1246,6 +1269,7 @@ async def receive_setting_value(
         "take_profit_pct": (1, 1000),
         "max_trade_usdc": (0.1, 100_000),
         "min_trade_usdc": (0.01, 10_000),
+        "max_slippage_cents": (1, 50),
         "copy_delay_seconds": (0, 3600),
         "confirmation_threshold_usdc": (0.01, 100_000),
         "max_expiry_days": (1, 365),

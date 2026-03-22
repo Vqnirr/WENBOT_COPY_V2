@@ -944,7 +944,9 @@ async def menu_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "5️⃣ Passez en réel quand vous êtes prêt\n\n"
             "💰 Frais : 1% par trade copié\n"
             "🔒 Clés chiffrées AES-256 — jamais exposées\n"
-            "⚡ Copie en < 15 secondes après le trader"
+            "⚡ Copie en < 1 seconde après le trader\n"
+            "📏 Protection slippage : bloque si prix trop éloigné\n"
+            "🔄 Ordres FOK → FAK : fill total puis partiel si besoin"
         )
         keyboard = [
             [InlineKeyboardButton("⬅️ Page 1/2", callback_data="menu_help")],

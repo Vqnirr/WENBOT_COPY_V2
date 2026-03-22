@@ -66,6 +66,7 @@ class UserSettings(Base):
     take_profit_pct: Mapped[float] = mapped_column(Float, default=50.0)
     max_trade_usdc: Mapped[float] = mapped_column(Float, default=100.0)
     min_trade_usdc: Mapped[float] = mapped_column(Float, default=1.0)
+    max_slippage_cents: Mapped[float] = mapped_column(Float, default=5.0)
 
     # Copy behavior
     copy_delay_seconds: Mapped[int] = mapped_column(Integer, default=0)
