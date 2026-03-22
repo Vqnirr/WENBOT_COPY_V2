@@ -282,9 +282,9 @@ class PolymarketClient:
                 "type": "TRADE",
             }
             if start:
-                # API may expect seconds or milliseconds — send seconds
-                # (if it expects ms, multiply; tests show seconds work)
-                params["start"] = start
+                # API expects milliseconds — we store seconds internally
+                # so multiply by 1000 for the API request
+                params["start"] = start * 1000
             if side:
                 params["side"] = side.upper()
 

@@ -66,6 +66,8 @@ class WalletState:
     initialized: bool = False
     # L4: last activity timestamp (unix seconds) for activity-based detection
     last_activity_ts: int = 0
+    # L4: seen tx hashes to avoid re-processing same trade
+    seen_tx_hashes: set = field(default_factory=set)
 
 
 class MultiMasterMonitor:
@@ -379,8 +381,12 @@ class MultiMasterMonitor:
             # Process new activities (newest first, so iterate in reverse for chronological)
             new_count = 0
             for act in reversed(activities):
-                # Skip if we've already seen this timestamp
-                if act.timestamp <= state.last_activity_ts:
+                # Skip if strictly older than last seen
+                if act.timestamp < state.last_activity_ts:
+                    continue
+
+                # Skip already-processed trades (dedup by tx_hash)
+                if act.tx_hash and act.tx_hash in state.seen_tx_hashes:
                     continue
 
                 # Skip dust trades
@@ -409,6 +415,13 @@ class MultiMasterMonitor:
                     f"{act.side} {act.size:.2f} shares @ ${act.price:.4f} "
                     f"({act.usdc_size:.2f} USDC) — {act.title[:50]}"
                 )
+
+                # Mark tx as seen (prevent re-processing on next poll)
+                if act.tx_hash:
+                    state.seen_tx_hashes.add(act.tx_hash)
+                    # Keep set bounded (last 500 tx hashes)
+                    if len(state.seen_tx_hashes) > 500:
+                        state.seen_tx_hashes = set(list(state.seen_tx_hashes)[-250:])
 
                 # Immediately queue this token for CLOB WS subscription
                 # so future trades on the same market are caught by L1 (~200ms)
