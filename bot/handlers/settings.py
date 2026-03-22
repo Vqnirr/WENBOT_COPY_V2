@@ -977,8 +977,10 @@ async def setting_selected(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             "  _Ex: 5% de 1000 USDC = 50 USDC par trade_\n\n"
             "**📊 Proportionnel** — Proportionnel au master trader\n"
             "  _Ex: Le master mise 2% de son capital → vous aussi_\n\n"
-            "**🧮 Kelly** — Critère de Kelly (avancé)\n"
-            "  _Optimise la taille selon les probabilités du marché_",
+            "**🧮 Kelly** — Half-Kelly (avancé)\n"
+            "  _Calcule la mise optimale via les cotes du marché._\n"
+            "  _Mise plus grosse quand les odds sont favorables,_\n"
+            "  _plus petite quand le risque est élevé. Max 25% du capital._",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(keyboard),
         )

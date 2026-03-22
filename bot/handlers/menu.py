@@ -15,6 +15,25 @@ from bot.utils.banner import send_with_banner
 logger = logging.getLogger(__name__)
 
 
+async def _safe_edit(query, text: str, parse_mode: str = "Markdown",
+                     reply_markup=None) -> None:
+    """Edit a message — works for both text and photo (caption) messages."""
+    try:
+        await query.edit_message_text(
+            text, parse_mode=parse_mode, reply_markup=reply_markup
+        )
+    except Exception:
+        # Message is a photo → can't edit_message_text.
+        # Delete the photo and send a new text message.
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        await query.message.chat.send_message(
+            text, parse_mode=parse_mode, reply_markup=reply_markup
+        )
+
+
 def _build_main_menu_content(tg_user, user) -> tuple[str, list]:
     """Build main menu text and keyboard (single source of truth)."""
     if user.is_active and not user.is_paused:
@@ -484,9 +503,7 @@ async def menu_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         [InlineKeyboardButton("🏠 Menu principal", callback_data="menu_back")],
     ])
 
-    await query.edit_message_text(
-        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    await _safe_edit(query, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 # ── Positions ────────────────────────────────────────
@@ -527,7 +544,7 @@ async def menu_positions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             [InlineKeyboardButton("🔄 Rafraîchir", callback_data="menu_positions")],
             [InlineKeyboardButton("🏠 Menu principal", callback_data="menu_back")],
         ]
-        await query.edit_message_text(
+        await _safe_edit(query, 
             text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
         )
         return
@@ -635,9 +652,7 @@ async def menu_positions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         [InlineKeyboardButton("🔄 Rafraîchir", callback_data="menu_positions")],
         [InlineKeyboardButton("🏠 Menu principal", callback_data="menu_back")],
     ]
-    await query.edit_message_text(
-        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    await _safe_edit(query, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 # ── History ──────────────────────────────────────────
@@ -685,9 +700,7 @@ async def menu_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         text = "\n".join(lines)
 
     keyboard = [[InlineKeyboardButton("🏠 Menu principal", callback_data="menu_back")]]
-    await query.edit_message_text(
-        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    await _safe_edit(query, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 # ── Deposit (inline summary + link to /deposit) ─────
@@ -722,9 +735,7 @@ async def menu_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         [InlineKeyboardButton("🏠 Menu principal", callback_data="menu_back")],
     ]
 
-    await query.edit_message_text(
-        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    await _safe_edit(query, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 # ── Withdraw / Bridge / Settings / Traders ──────────────────────────
@@ -771,7 +782,7 @@ async def menu_traders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             [InlineKeyboardButton("➕ Ajouter un trader", callback_data="set_followed")],
             [InlineKeyboardButton("🏠 Menu", callback_data="menu_back")],
         ]
-        await query.edit_message_text(
+        await _safe_edit(query, 
             text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
         )
         return
@@ -810,9 +821,7 @@ async def menu_traders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         InlineKeyboardButton("🏠 Menu", callback_data="menu_back"),
     ])
 
-    await query.edit_message_text(
-        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    await _safe_edit(query, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 async def menu_trader_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -942,9 +951,7 @@ async def menu_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             [InlineKeyboardButton("🏠 Menu principal", callback_data="menu_back")],
         ]
 
-    await query.edit_message_text(
-        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    await _safe_edit(query, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 # ── Switch wallet ──────────────────────────────────
@@ -963,7 +970,7 @@ async def menu_switch_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE)
         primary = user.wallet_address or ""
 
     if len(wallets) < 2:
-        await query.edit_message_text(
+        await _safe_edit(query, 
             "ℹ️ Vous n'avez qu'un seul wallet enregistré.\n"
             "Utilisez « 🧭 Ajouter un nouveau wallet » pour en ajouter un autre.",
             reply_markup=InlineKeyboardMarkup(
@@ -992,7 +999,7 @@ async def menu_switch_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE)
         [InlineKeyboardButton("⬅️ Retour", callback_data="menu_balance")]
     )
 
-    await query.edit_message_text(
+    await _safe_edit(query, 
         "\n".join(lines) + "\n\nSélectionnez le wallet à activer :",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard),
@@ -1019,7 +1026,7 @@ async def switch_wallet_callback(update: Update, context: ContextTypes.DEFAULT_T
                 break
 
         if not target:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 "❌ Wallet introuvable.",
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("⬅️ Retour", callback_data="menu_balance")]]
@@ -1033,7 +1040,7 @@ async def switch_wallet_callback(update: Update, context: ContextTypes.DEFAULT_T
                 f"UserWallet {target.id} has no encrypted_key — "
                 f"cannot switch to {target.address[:10]}..."
             )
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 "❌ Ce wallet n'a pas de clé privée enregistrée.\n"
                 "Réimportez-le via « Ajouter un wallet ».",
                 reply_markup=InlineKeyboardMarkup(
@@ -1061,7 +1068,7 @@ async def switch_wallet_callback(update: Update, context: ContextTypes.DEFAULT_T
 
         short = f"{target.address[:6]}...{target.address[-4:]}"
 
-    await query.edit_message_text(
+    await _safe_edit(query, 
         f"✅ **Wallet activé !**\n\n"
         f"📬 Wallet actif : `{short}`\n\n"
         "Ce wallet sera maintenant utilisé pour le copy-trading.",
@@ -1089,7 +1096,7 @@ async def menu_delete_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE)
         primary = user.wallet_address or ""
 
     if not wallets:
-        await query.edit_message_text(
+        await _safe_edit(query, 
             "ℹ️ Aucun wallet enregistré.",
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("⬅️ Retour", callback_data="menu_balance")]]
@@ -1117,7 +1124,7 @@ async def menu_delete_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE)
         [InlineKeyboardButton("⬅️ Retour", callback_data="menu_balance")]
     )
 
-    await query.edit_message_text(
+    await _safe_edit(query, 
         "\n".join(lines) + "\n\nSélectionnez le wallet à supprimer :",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard),
@@ -1143,7 +1150,7 @@ async def delete_wallet_confirm(update: Update, context: ContextTypes.DEFAULT_TY
                 break
 
         if not target:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 "❌ Wallet introuvable.",
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("⬅️ Retour", callback_data="menu_balance")]]
@@ -1183,7 +1190,7 @@ async def delete_wallet_confirm(update: Update, context: ContextTypes.DEFAULT_TY
             InlineKeyboardButton("❌ Annuler", callback_data="menu_balance"),
         ]
     ]
-    await query.edit_message_text(
+    await _safe_edit(query, 
         warning,
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard),
@@ -1209,7 +1216,7 @@ async def delete_wallet_exec(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 break
 
         if not target:
-            await query.edit_message_text("❌ Wallet introuvable.")
+            await _safe_edit(query, "❌ Wallet introuvable.")
             return
 
         short = f"{target.address[:6]}...{target.address[-4:]}"
@@ -1257,7 +1264,7 @@ async def delete_wallet_exec(update: Update, context: ContextTypes.DEFAULT_TYPE)
             f"{' [was active]' if is_active else ''}"
         )
 
-    await query.edit_message_text(
+    await _safe_edit(query, 
         f"✅ Wallet `{short}` supprimé.\n\n"
         f"La clé privée chiffrée a été effacée de nos serveurs.{extra_msg}",
         parse_mode="Markdown",
@@ -1291,7 +1298,7 @@ async def menu_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         followed = us.followed_wallets or []
 
     if not followed:
-        await query.edit_message_text(
+        await _safe_edit(query, 
             "📡 **DASHBOARD — TRADERS SUIVIS**\n"
             "━━━━━━━━━━━━━━━━━━━━\n\n"
             "Aucun trader suivi.\n"
@@ -1441,9 +1448,7 @@ async def menu_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         ],
         [InlineKeyboardButton("🏠 Menu", callback_data="menu_back")],
     ]
-    await query.edit_message_text(
-        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    await _safe_edit(query, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 # ── Récap : trades copiés par le bot pour l'utilisateur ───
@@ -1463,7 +1468,7 @@ async def menu_recap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     except Exception as e:
         logger.error(f"menu_recap error: {e}", exc_info=True)
         try:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 f"❌ **Erreur Récap**\n\n`{str(e)[:200]}`\n\n"
                 "Réessayez dans quelques secondes.",
                 parse_mode="Markdown",
@@ -1515,7 +1520,7 @@ async def _menu_recap_impl(query) -> None:
             t.created_at = _aware(t.created_at)
 
     if not followed:
-        await query.edit_message_text(
+        await _safe_edit(query, 
             "📋 **RÉCAP — MES COPIES**\n━━━━━━━━━━━━━━━━━━━━\n\n"
             "Aucun trader suivi.",
             parse_mode="Markdown",
@@ -1628,9 +1633,7 @@ async def _menu_recap_impl(query) -> None:
         ],
         [InlineKeyboardButton("🏠 Menu", callback_data="menu_back")],
     ]
-    await query.edit_message_text(
-        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    await _safe_edit(query, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 # ── Paper Wallet ─────────────────────────────────────
@@ -1860,9 +1863,7 @@ async def menu_paper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         ],
         [InlineKeyboardButton("🏠 Menu principal", callback_data="menu_back")],
     ]
-    await query.edit_message_text(
-        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    await _safe_edit(query, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 async def paper_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1947,7 +1948,7 @@ async def paper_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     except Exception as e:
         logger.error(f"paper_report error: {e}", exc_info=True)
         try:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 f"❌ **Erreur generation PDF**\n\n`{str(e)[:300]}`\n\n"
                 "Reessayez dans quelques secondes.",
                 parse_mode="Markdown",
@@ -1977,7 +1978,7 @@ async def dashboard_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             followed = us.followed_wallets or []
 
         if not followed:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 "❌ **Aucun trader suivi.**\n\n"
                 "Ajoutez des traders dans les parametres.",
                 parse_mode="Markdown",
@@ -2019,7 +2020,7 @@ async def dashboard_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     except Exception as e:
         logger.error(f"dashboard_report error: {e}", exc_info=True)
         try:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 f"❌ **Erreur generation rapport traders**\n\n`{str(e)[:300]}`\n\n"
                 "Reessayez dans quelques secondes.",
                 parse_mode="Markdown",
@@ -2048,7 +2049,7 @@ async def dashboard_report_pdf(update: Update, context: ContextTypes.DEFAULT_TYP
             followed = us.followed_wallets or []
 
         if not followed:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 "❌ **Aucun trader suivi.**",
                 parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup([
@@ -2079,7 +2080,7 @@ async def dashboard_report_pdf(update: Update, context: ContextTypes.DEFAULT_TYP
     except Exception as e:
         logger.error(f"dashboard_report_pdf error: {e}", exc_info=True)
         try:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 f"❌ **Erreur PDF traders**\n\n`{str(e)[:300]}`",
                 parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup([
@@ -2160,7 +2161,7 @@ async def paper_report_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     except Exception as e:
         logger.error(f"paper_report_pdf error: {e}", exc_info=True)
         try:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 f"❌ **Erreur PDF**\n\n`{str(e)[:300]}`",
                 parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup([
@@ -2195,9 +2196,7 @@ async def paper_set_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         ],
         [InlineKeyboardButton("⬅️ Retour", callback_data="menu_paper")],
     ]
-    await query.edit_message_text(
-        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    await _safe_edit(query, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 async def paper_init_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2209,7 +2208,7 @@ async def paper_init_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     try:
         amount = float(amount_str)
     except ValueError:
-        await query.edit_message_text("❌ Montant invalide.")
+        await _safe_edit(query, "❌ Montant invalide.")
         return
 
     async with async_session() as session:
@@ -2235,7 +2234,7 @@ async def paper_init_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         await session.commit()
 
-    await query.edit_message_text(
+    await _safe_edit(query, 
         f"✅ **Paper wallet réinitialisé !**\n\n"
         f"💰 Nouveau solde : **{amount:.0f} USDC**\n"
         f"🏁 Solde initial : **{amount:.0f} USDC**\n\n"
@@ -2282,7 +2281,7 @@ async def paper_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         await session.commit()
 
-    await query.edit_message_text(
+    await _safe_edit(query, 
         f"🔁 **Paper wallet réinitialisé !**\n\n"
         f"💰 Solde remis à : **{initial:.0f} USDC**\n"
         f"🗑 {len(trade_ids)} trade(s) paper supprimé(s).\n"
@@ -2317,7 +2316,7 @@ async def export_pk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     async with async_session() as session:
         user = await get_user_by_telegram_id(session, tg_user.id)
         if not user or not user.encrypted_private_key:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 "❌ Aucune clé privée enregistrée pour ce wallet."
             )
             return
@@ -2330,7 +2329,7 @@ async def export_pk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
         except Exception as e:
             logger.error(f"Failed to decrypt PK for export (user {tg_user.id}): {e}")
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 "❌ Erreur lors du déchiffrement. Contactez le support."
             )
             return
@@ -2358,7 +2357,7 @@ async def export_pk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     keyboard = [
         [InlineKeyboardButton("🏠 Menu principal", callback_data="menu_back")],
     ]
-    await query.edit_message_text(
+    await _safe_edit(query, 
         "✅ Clé privée envoyée ci-dessous.\n\n"
         "⏱️ Le message sera auto-supprimé dans **60 secondes**.\n"
         "Copiez-la dans un endroit sûr maintenant.",
@@ -2395,7 +2394,7 @@ async def stop_copy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         mode = "📝 Paper" if user.paper_trading else "💵 Live"
 
         if user.is_paused:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 f"⚠️ Le copytrading ({mode}) est déjà en pause.",
                 parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup([
@@ -2407,7 +2406,7 @@ async def stop_copy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user.is_paused = True
         await session.commit()
 
-    await query.edit_message_text(
+    await _safe_edit(query, 
         f"🛑 **Copytrading arrêté**\n"
         f"━━━━━━━━━━━━━━━━━━━━\n\n"
         f"Mode : {mode}\n"
@@ -2437,7 +2436,7 @@ async def resume_copy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         user.is_paused = False
         await session.commit()
 
-    await query.edit_message_text(
+    await _safe_edit(query, 
         f"▶️ **Copytrading relancé !**\n"
         f"━━━━━━━━━━━━━━━━━━━━\n\n"
         f"Mode : {mode}\n"
@@ -2492,9 +2491,7 @@ async def menu_back(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         text, keyboard = _build_main_menu_content(tg_user, user)
         text = await _enrich_menu_text(session, user, text)
 
-    await query.edit_message_text(
-        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    await _safe_edit(query, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 # ── Trader Report (wallet tracker) ─────────────────────
@@ -2512,7 +2509,7 @@ async def trader_report_select(update: Update, context: ContextTypes.DEFAULT_TYP
         followed = us.followed_wallets or []
 
     if not followed:
-        await query.edit_message_text(
+        await _safe_edit(query, 
             "❌ Aucun trader suivi.\n\nAjoutez un wallet dans ⚙️ Paramètres.",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([
@@ -2541,7 +2538,7 @@ async def trader_report_select(update: Update, context: ContextTypes.DEFAULT_TYP
         ])
     keyboard.append([InlineKeyboardButton("🏠 Menu", callback_data="menu_back")])
 
-    await query.edit_message_text(
+    await _safe_edit(query, 
         "📊 **RAPPORT TRADER**\n━━━━━━━━━━━━━━━━━━━━\n\n"
         "Choisissez un trader :\n"
         "📊 = Rapport détaillé | 🎯 = Analyse & filtres par catégorie",
@@ -2682,7 +2679,7 @@ async def trader_report_generate(update: Update, context: ContextTypes.DEFAULT_T
             ],
         ]
 
-        await query.edit_message_text(
+        await _safe_edit(query, 
             text, parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
@@ -2690,7 +2687,7 @@ async def trader_report_generate(update: Update, context: ContextTypes.DEFAULT_T
     except Exception as e:
         logger.error(f"trader_report error: {e}", exc_info=True)
         try:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 f"❌ **Erreur rapport trader**\n\n`{str(e)[:300]}`",
                 parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup([
@@ -2973,7 +2970,7 @@ async def trader_single_html(update: Update, context: ContextTypes.DEFAULT_TYPE)
     except Exception as e:
         logger.error(f"trader_single_html error: {e}", exc_info=True)
         try:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 f"❌ **Erreur rapport HTML**\n\n`{str(e)[:300]}`",
                 parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup([
@@ -3042,7 +3039,7 @@ async def trader_single_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     except Exception as e:
         logger.error(f"trader_single_pdf error: {e}", exc_info=True)
         try:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 f"❌ **Erreur rapport PDF**\n\n`{str(e)[:300]}`",
                 parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup([
@@ -3228,7 +3225,7 @@ async def trader_category_analysis(update: Update, context: ContextTypes.DEFAULT
             InlineKeyboardButton("🏠 Menu", callback_data="menu_back"),
         ])
 
-        await query.edit_message_text(
+        await _safe_edit(query, 
             text, parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
@@ -3236,7 +3233,7 @@ async def trader_category_analysis(update: Update, context: ContextTypes.DEFAULT
     except Exception as e:
         logger.error(f"trader_category_analysis error: {e}", exc_info=True)
         try:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 f"❌ **Erreur analyse catégories**\n\n`{str(e)[:300]}`",
                 parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup([
@@ -3495,7 +3492,7 @@ async def menu_scanner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     cfg = _get_scan_config(context)
     text, keyboard = _build_scanner_menu(cfg)
 
-    await query.edit_message_text(
+    await _safe_edit(query, 
         text, parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
@@ -3515,7 +3512,7 @@ async def scan_toggle_category(update: Update, context: ContextTypes.DEFAULT_TYP
     await query.answer(f"{'✅' if cat in cfg['categories'] else '❌'} {cat}")
 
     text, keyboard = _build_scanner_menu(cfg)
-    await query.edit_message_text(
+    await _safe_edit(query, 
         text, parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
@@ -3533,7 +3530,7 @@ async def scan_toggle_pnl(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await query.answer(f"{'✅' if cfg[key] else '❌'} Bénéfice {period.upper()}")
 
     text, keyboard = _build_scanner_menu(cfg)
-    await query.edit_message_text(
+    await _safe_edit(query, 
         text, parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
@@ -3549,7 +3546,7 @@ async def scan_cycle_pos_min(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await query.answer(f"📊 Positions min: {label}")
 
     text, keyboard = _build_scanner_menu(cfg)
-    await query.edit_message_text(
+    await _safe_edit(query, 
         text, parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
@@ -3565,7 +3562,7 @@ async def scan_cycle_pos_max(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await query.answer(f"📊 Positions max: {label}")
 
     text, keyboard = _build_scanner_menu(cfg)
-    await query.edit_message_text(
+    await _safe_edit(query, 
         text, parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
@@ -3581,7 +3578,7 @@ async def scan_cycle_vol_min(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await query.answer(f"💵 Volume min: {label}")
 
     text, keyboard = _build_scanner_menu(cfg)
-    await query.edit_message_text(
+    await _safe_edit(query, 
         text, parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
@@ -3597,7 +3594,7 @@ async def scan_cycle_vol_max(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await query.answer(f"💵 Volume max: {label}")
 
     text, keyboard = _build_scanner_menu(cfg)
-    await query.edit_message_text(
+    await _safe_edit(query, 
         text, parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
@@ -3611,7 +3608,7 @@ async def scan_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     cfg = _get_scan_config(context)
 
     if not cfg["categories"]:
-        await query.edit_message_text(
+        await _safe_edit(query, 
             "❌ **Sélectionnez au moins une catégorie.**",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([
@@ -3621,7 +3618,7 @@ async def scan_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     # Show progress
-    await query.edit_message_text(
+    await _safe_edit(query, 
         "🔍 **SCAN EN COURS…**\n"
         "━━━━━━━━━━━━━━━━━━━━\n\n"
         f"📂 Catégories : {', '.join(cfg['categories'])}\n"
@@ -3651,7 +3648,7 @@ async def scan_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         # Progress callback
         async def _progress(current, total, msg):
             try:
-                await query.edit_message_text(
+                await _safe_edit(query, 
                     f"🔍 **SCAN EN COURS…**\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n\n"
                     f"{msg}\n"
@@ -3671,7 +3668,7 @@ async def scan_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         # Build results message
         if not results:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 "🔍 **RÉSULTATS DU SCAN**\n"
                 "━━━━━━━━━━━━━━━━━━━━\n\n"
                 "❌ **Aucun trader ne correspond à tes critères.**\n\n"
@@ -3751,14 +3748,14 @@ async def scan_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             InlineKeyboardButton("🏠 Menu", callback_data="menu_back"),
         ])
 
-        await query.edit_message_text(
+        await _safe_edit(query, 
             text, parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
 
     except Exception as e:
         logger.error(f"scan_run error: {e}", exc_info=True)
-        await query.edit_message_text(
+        await _safe_edit(query, 
             f"❌ **Erreur pendant le scan**\n\n`{str(e)[:300]}`",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([
@@ -4018,7 +4015,7 @@ async def scan_report_html(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     scan_cfg = context.user_data.get("scan_filters", {})
 
     if not results:
-        await query.edit_message_text(
+        await _safe_edit(query, 
             "❌ **Aucun résultat de scan en mémoire.**\n"
             "Relance un scan d'abord.",
             parse_mode="Markdown",
@@ -4048,7 +4045,7 @@ async def scan_report_html(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     except Exception as e:
         logger.error(f"scan_report_html error: {e}", exc_info=True)
         try:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 f"❌ **Erreur rapport HTML**\n\n`{str(e)[:300]}`",
                 parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup([

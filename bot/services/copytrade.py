@@ -218,6 +218,7 @@ class CopyTradeEngine:
                         master_amount_usdc=signal.size * signal.price,
                         master_portfolio_usdc=master_portfolio_usdc,
                         current_balance_usdc=balance,
+                        market_price=signal.price,
                     )
                 except SizingError as e:
                     logger.warning(f"[{tg_id}] ❌ Sizing error: {e}")
