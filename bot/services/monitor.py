@@ -110,6 +110,8 @@ class MultiMasterMonitor:
         self._poll_signals = 0
         self._activity_signals = 0
         self._dedup_count = 0
+        # Callback for live token subscription (set by main.py)
+        self._on_new_token: Optional[Callable[[str], None]] = None
 
     async def start(self) -> None:
         """Start monitoring in background."""
@@ -323,7 +325,7 @@ class MultiMasterMonitor:
                     await asyncio.sleep(10)
                     continue
 
-                await asyncio.sleep(1)  # L4: 1 second interval
+                await asyncio.sleep(0.5)  # L4: 500ms interval
 
                 # Check all wallets for new activity in parallel
                 wallets = list(self._wallet_states.keys())
@@ -400,10 +402,15 @@ class MultiMasterMonitor:
                 )
 
                 logger.info(
-                    f"L4 Activity [{wallet[:10]}...]: "
+                    f"🚨 L4 Activity [{wallet[:10]}...]: "
                     f"{act.side} {act.size:.2f} shares @ ${act.price:.4f} "
                     f"({act.usdc_size:.2f} USDC) — {act.title[:50]}"
                 )
+
+                # Immediately queue this token for CLOB WS subscription
+                # so future trades on the same market are caught by L1 (~200ms)
+                if token_id:
+                    self._live_subscribe_token(token_id)
 
                 await self._emit_signal(signal)
 
@@ -639,6 +646,19 @@ class MultiMasterMonitor:
                 await self._on_signal(signal)
             except Exception as e:
                 logger.error(f"Signal handler error: {e}")
+
+    def _live_subscribe_token(self, token_id: str) -> None:
+        """Immediately queue a new token for CLOB WS subscription.
+
+        Called by L4 when a new trade is detected on a token we weren't
+        subscribed to. This ensures future trades on the same market
+        are caught by L1 (~200ms) instead of waiting for the next sync.
+        """
+        if self._on_new_token:
+            try:
+                self._on_new_token(token_id)
+            except Exception as e:
+                logger.debug(f"Live subscribe failed for {token_id[:16]}...: {e}")
 
     @property
     def watched_wallets(self) -> list[str]:

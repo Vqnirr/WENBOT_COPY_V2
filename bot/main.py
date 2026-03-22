@@ -146,39 +146,150 @@ async def main() -> None:
     # ── L1: CLOB WebSocket — 0 BLOC (fastest) ──────────────
     from bot.services.clob_ws_monitor import ClobWsMonitor, RawWsEvent
 
+    # Live subscription: when L4 detects a new token, subscribe immediately
+    def on_new_token_detected(token_id: str):
+        """Called by monitor when L4 finds a trade on an unknown token."""
+        asyncio.create_task(_live_subscribe_token(token_id))
+
+    async def _live_subscribe_token(token_id: str):
+        """Immediately add a token to CLOB WS subscriptions."""
+        try:
+            current = clob_ws_monitor._subscribed_assets.copy()
+            if token_id not in current:
+                current.add(token_id)
+                await clob_ws_monitor.update_subscriptions(current)
+                logger.info(f"L1: live-subscribed to new token {token_id[:20]}...")
+        except Exception as e:
+            logger.debug(f"Live subscribe failed: {e}")
+
+    monitor._on_new_token = on_new_token_detected
+
     async def handle_clob_ws_event(evt: RawWsEvent) -> None:
-        """L1: CLOB trade detected → check affected wallets instantly."""
+        """L1: CLOB trade detected → instantly check activity for all wallets.
+
+        The CLOB WS tells us "a trade happened on token X" but not WHO.
+        We immediately check the /activity endpoint for all watched wallets
+        to see if one of our traders made this trade. ~200ms total.
+        """
         if evt.type in ("last_trade_price", "trade"):
             token_id = evt.payload.get("asset_id") or evt.payload.get("asset") or ""
             if token_id:
-                await monitor.on_clob_trade(token_id)
-            else:
-                # Unknown token — check all wallets
-                await monitor.fast_check_all_wallets()
+                # Fire-and-forget: check activity for all wallets instantly
+                asyncio.create_task(monitor.on_clob_trade(token_id))
+                # Also trigger L4 activity check immediately (don't wait for 1s poll)
+                for wallet in monitor.watched_wallets:
+                    asyncio.create_task(monitor._check_wallet_activity(wallet))
 
     clob_ws_monitor = ClobWsMonitor(on_event=handle_clob_ws_event)
 
-    # Sync CLOB WS subscriptions with tracked tokens
+    # Sync CLOB WS subscriptions — smart pattern-based subscription
     async def sync_clob_ws_subscriptions():
-        """Subscribe to tokens held by followed traders for instant detection."""
+        """Subscribe to tokens the trader is LIKELY to trade next.
+
+        Strategy:
+        1. Analyze recent activity → extract market slug patterns
+           (e.g., "btc-updown-5m-1234" → pattern "btc-updown-5m")
+        2. Generate upcoming market slugs from patterns
+           (e.g., next 10 x 5-min slots)
+        3. Fetch token_ids for those upcoming markets
+        4. Subscribe to ALL of them on the CLOB WS
+
+        Result: when the trader trades a BTC 5-min market we ALREADY
+        have the token subscribed → ~200ms detection.
+        """
+        import re
+        import time as _time
+
         try:
             token_ids: set[str] = set()
+            slug_patterns: set[str] = set()
+
+            # 0. Include tokens queued by _analyze_trader_markets (add-trader flow)
+            import bot.services.monitor as monitor_mod
+            if hasattr(monitor_mod, "_pending_subscriptions"):
+                pending = monitor_mod._pending_subscriptions
+                token_ids.update(pending)
+                pending.clear()
+
             for wallet in monitor.watched_wallets:
+                # 1. Tokens from current positions
                 positions = await polymarket_client.get_positions_by_address(wallet)
                 for p in positions:
                     if p.token_id:
                         token_ids.add(p.token_id)
+
+                # 2. Analyze recent activity to find slug patterns
+                activities = await polymarket_client.get_activity_by_address(
+                    wallet, limit=50
+                )
+                for act in activities:
+                    if act.token_id:
+                        token_ids.add(act.token_id)
+                    if act.slug:
+                        # Extract pattern: "btc-updown-5m-1774174200" → "btc-updown-5m"
+                        pattern = re.sub(r"-\d{8,}$", "", act.slug)
+                        if pattern and pattern != act.slug:
+                            slug_patterns.add(pattern)
+
+            # 3. For each pattern, generate upcoming market slugs and fetch tokens
+            if slug_patterns:
+                logger.info(f"L1: detected trader patterns: {slug_patterns}")
+
+                now = int(_time.time())
+                http = await polymarket_client._get_http()
+
+                for pattern in slug_patterns:
+                    # Detect interval from pattern name
+                    if "5m" in pattern:
+                        interval = 300
+                    elif "15m" in pattern:
+                        interval = 900
+                    elif "1h" in pattern:
+                        interval = 3600
+                    else:
+                        interval = 300  # default 5min
+
+                    current_slot = (now // interval) * interval
+
+                    # Check upcoming slots (current + next 10)
+                    for offset in range(-1, 12):
+                        ts = current_slot + (offset * interval)
+                        slug = f"{pattern}-{ts}"
+
+                        try:
+                            resp = await http.get(
+                                f"https://gamma-api.polymarket.com/events",
+                                params={"slug": slug},
+                            )
+                            if resp.status_code == 200:
+                                events = resp.json()
+                                for ev in events:
+                                    for mkt in ev.get("markets", []):
+                                        if mkt.get("active") and not mkt.get("closed"):
+                                            tids_raw = mkt.get("clobTokenIds", "")
+                                            # Parse JSON array string
+                                            for tid in re.findall(r"\d{10,}", tids_raw):
+                                                token_ids.add(tid)
+                        except Exception:
+                            continue
+
             if token_ids:
                 await clob_ws_monitor.update_subscriptions(token_ids)
-                logger.debug(f"L1 CLOB WS: tracking {len(token_ids)} tokens")
+                logger.info(
+                    f"L1 CLOB WS: subscribed to {len(token_ids)} tokens "
+                    f"({len(slug_patterns)} pattern(s): {slug_patterns})"
+                )
+            else:
+                logger.debug("L1: no tokens to subscribe to")
         except Exception as e:
             logger.warning(f"L1 CLOB WS subscription sync failed: {e}")
 
     # ── L2: Blockchain Listener — 1 BLOC ───────────────────
-    # DISABLED by default: costs ~43k Alchemy RPC calls/day.
-    # L1 (CLOB WS) is faster AND free. Enable only with paid Alchemy plan.
+    # Watches OrderFilled events on-chain. Catches ALL trades from any wallet.
+    # Uses free WSS (PublicNode) by default if no custom WSS configured.
     blockchain_listener = None
-    if settings.enable_l2_blockchain and settings.polygon_wss_url:
+    wss_url = settings.polygon_wss_url or "wss://polygon-bor-rpc.publicnode.com"
+    if settings.enable_l2_blockchain:
         from bot.services.blockchain_listener import (
             BlockchainListener,
             OrderFilledEvent,
@@ -193,10 +304,10 @@ async def main() -> None:
             await monitor.check_single_wallet(wallet)
 
         blockchain_listener = BlockchainListener(
-            wss_url=settings.polygon_wss_url,
+            wss_url=wss_url,
             on_trade_detected=on_blockchain_trade,
         )
-        logger.info("L2 BlockchainListener configured (Alchemy WSS)")
+        logger.info(f"L2 BlockchainListener configured (WSS: {wss_url[:50]}...)")
     else:
         logger.info(
             "L2 Blockchain disabled (ENABLE_L2_BLOCKCHAIN=false). "
@@ -212,10 +323,10 @@ async def main() -> None:
         id="pre_warm_clob_clients",
     )
 
-    # Sync L1 subscriptions every 60s
+    # Sync L1 subscriptions every 30s (new 5-min markets appear frequently)
     scheduler.add_job(
         sync_clob_ws_subscriptions,
-        "interval", seconds=60,
+        "interval", seconds=30,
         id="sync_clob_ws_subs",
     )
 

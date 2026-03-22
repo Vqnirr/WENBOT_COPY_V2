@@ -1,6 +1,8 @@
 """Settings handler — /settings command with inline keyboard menus."""
 
 import logging
+import re
+import time as _time
 from typing import Optional
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -18,6 +20,136 @@ from bot.models.settings import SizingMode, GasMode, GAS_MODE_LABELS, GAS_PRIORI
 from bot.services.user_service import get_user_by_telegram_id, get_or_create_settings, update_setting
 
 logger = logging.getLogger(__name__)
+
+
+async def _analyze_trader_markets(wallet_address: str) -> dict:
+    """Analyze a trader's recent activity and subscribe to their market patterns.
+
+    Returns dict with analysis results:
+        username, trade_count, patterns, total_subscribed
+    """
+    from bot.services.polymarket import polymarket_client
+
+    result = {
+        "username": "",
+        "trade_count": 0,
+        "patterns": {},
+        "total_subscribed": 0,
+    }
+
+    try:
+        # Get trader profile
+        try:
+            http = await polymarket_client._get_http()
+            resp = await http.get(
+                "https://polymarket.com/api/profile/userData",
+                params={"address": wallet_address},
+            )
+            if resp.status_code == 200:
+                profile = resp.json()
+                result["username"] = (
+                    profile.get("name")
+                    or profile.get("pseudonym")
+                    or profile.get("username")
+                    or ""
+                )
+        except Exception:
+            pass
+
+        # Get recent activity
+        activities = await polymarket_client.get_activity_by_address(
+            wallet_address, limit=100
+        )
+        result["trade_count"] = len(activities)
+
+        # Extract slug patterns
+        slug_patterns: dict[str, dict] = {}
+        token_ids: set[str] = set()
+
+        for act in activities:
+            if act.token_id:
+                token_ids.add(act.token_id)
+            if act.slug:
+                pattern = re.sub(r"-\d{8,}$", "", act.slug)
+                if pattern and pattern != act.slug:
+                    if pattern not in slug_patterns:
+                        slug_patterns[pattern] = {"count": 0}
+                    slug_patterns[pattern]["count"] += 1
+
+        # For each pattern, detect interval and fetch upcoming tokens
+        for pattern, info in slug_patterns.items():
+            if "5m" in pattern:
+                interval = 300
+                interval_label = "5 min"
+            elif "15m" in pattern:
+                interval = 900
+                interval_label = "15 min"
+            elif "1h" in pattern:
+                interval = 3600
+                interval_label = "1 heure"
+            else:
+                interval = 300
+                interval_label = "récurrent"
+
+            info["interval"] = interval_label
+            info["token_count"] = 0
+
+            # Fetch upcoming market tokens for this pattern
+            now = int(_time.time())
+            current_slot = (now // interval) * interval
+
+            for offset in range(-1, 12):
+                ts = current_slot + (offset * interval)
+                slug = f"{pattern}-{ts}"
+                try:
+                    resp = await http.get(
+                        "https://gamma-api.polymarket.com/events",
+                        params={"slug": slug},
+                    )
+                    if resp.status_code == 200:
+                        events = resp.json()
+                        for ev in events:
+                            for mkt in ev.get("markets", []):
+                                if mkt.get("active") and not mkt.get("closed"):
+                                    tids_raw = mkt.get("clobTokenIds", "")
+                                    for tid in re.findall(r"\d{10,}", tids_raw):
+                                        token_ids.add(tid)
+                                        info["token_count"] += 1
+                except Exception:
+                    continue
+
+        result["patterns"] = slug_patterns
+
+        # Also get current positions tokens
+        positions = await polymarket_client.get_positions_by_address(wallet_address)
+        for p in positions:
+            if p.token_id:
+                token_ids.add(p.token_id)
+
+        result["total_subscribed"] = len(token_ids)
+
+        # Subscribe to all tokens immediately on CLOB WS
+        if token_ids:
+            try:
+                from bot.services.clob_ws_monitor import ClobWsMonitor
+                # Access the running clob_ws_monitor instance — we store it in module scope
+                # For now, we'll trigger a refresh via the global subscription sync
+                # by storing the tokens in a shared location
+                import bot.services.monitor as monitor_mod
+                if hasattr(monitor_mod, "_pending_subscriptions"):
+                    monitor_mod._pending_subscriptions.update(token_ids)
+                else:
+                    monitor_mod._pending_subscriptions = token_ids.copy()
+                logger.info(
+                    f"Trader analysis: {len(token_ids)} tokens queued for L1 subscription"
+                )
+            except Exception as e:
+                logger.warning(f"Failed to queue subscriptions: {e}")
+
+    except Exception as e:
+        logger.error(f"Trader analysis failed for {wallet_address[:10]}...: {e}")
+
+    return result
 
 # Conversation states
 MAIN_MENU, EDIT_VALUE, ADD_WALLET = range(3)
@@ -946,9 +1078,47 @@ async def follow_add_receive(update: Update, context: ContextTypes.DEFAULT_TYPE)
         wallets.append(address)
         await update_setting(session, us, "followed_wallets", wallets)
 
+        # ── Analyze trader's markets and subscribe instantly ──
         await update.message.reply_text(
-            f"✅ Trader `{address[:6]}...{address[-4:]}` ajouté !\n\n"
-            f"Vous suivez maintenant **{len(wallets)}** trader(s).",
+            f"✅ Trader `{address[:6]}...{address[-4:]}` ajouté !\n"
+            f"🔍 Analyse des marchés en cours...",
+            parse_mode="Markdown",
+        )
+
+        analysis = await _analyze_trader_markets(address)
+
+        # Build success message with analysis results
+        msg_parts = [
+            f"✅ **Trader analysé avec succès !**\n",
+            f"👤 `{address[:6]}...{address[-4:]}`",
+        ]
+        if analysis.get("username"):
+            msg_parts.append(f"📛 {analysis['username']}")
+
+        msg_parts.append(f"\n📊 **Activité récente :**")
+        msg_parts.append(f"• {analysis.get('trade_count', 0)} trades détectés")
+
+        if analysis.get("patterns"):
+            msg_parts.append(f"\n🎯 **Marchés identifiés :**")
+            for pattern, info in analysis["patterns"].items():
+                msg_parts.append(
+                    f"• `{pattern}` — {info.get('interval', '?')} "
+                    f"({info.get('token_count', 0)} tokens abonnés)"
+                )
+        else:
+            msg_parts.append(f"\n⚠️ Aucun pattern récurrent détecté — "
+                           f"L4 backup actif (500ms)")
+
+        if analysis.get("total_subscribed", 0) > 0:
+            msg_parts.append(
+                f"\n⚡ **{analysis['total_subscribed']} tokens** "
+                f"abonnés sur le CLOB WebSocket"
+            )
+            msg_parts.append(f"🚀 Détection instantanée (~200ms)")
+        msg_parts.append(f"\n👥 Vous suivez **{len(wallets)}** trader(s).")
+
+        await update.message.reply_text(
+            "\n".join(msg_parts),
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("👥 Traders suivis", callback_data="menu_traders")],
