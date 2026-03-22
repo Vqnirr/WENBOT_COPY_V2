@@ -4,7 +4,7 @@ import logging
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import CallbackQueryHandler, ContextTypes
-from sqlalchemy import select, func, desc
+from sqlalchemy import select, func, desc, delete
 
 from bot.config import settings
 from bot.db.session import async_session
@@ -2261,26 +2261,32 @@ async def paper_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         initial = user.paper_initial_balance
         user.paper_balance = initial
 
-        # Mark all open paper trades as settled
-        from bot.models.trade import Trade, TradeStatus
-        result = await session.execute(
-            select(Trade).where(
+        # Delete ALL paper trades — clean slate
+        from bot.models.trade import Trade
+        from bot.models.fee import FeeRecord
+        # First delete fee records linked to paper trades
+        paper_trade_ids = await session.execute(
+            select(Trade.id).where(
                 Trade.user_id == user.id,
                 Trade.is_paper == True,  # noqa: E712
-                Trade.is_settled == False,  # noqa: E712
             )
         )
-        for trade in result.scalars().all():
-            trade.is_settled = True
-            if trade.settlement_pnl is None:
-                trade.settlement_pnl = 0.0
+        trade_ids = [row[0] for row in paper_trade_ids.all()]
+        if trade_ids:
+            await session.execute(
+                delete(FeeRecord).where(FeeRecord.trade_id.in_(trade_ids))
+            )
+            await session.execute(
+                delete(Trade).where(Trade.id.in_(trade_ids))
+            )
 
         await session.commit()
 
     await query.edit_message_text(
         f"🔁 **Paper wallet réinitialisé !**\n\n"
         f"💰 Solde remis à : **{initial:.0f} USDC**\n"
-        "Toutes les positions paper ont été fermées.",
+        f"🗑 {len(trade_ids)} trade(s) paper supprimé(s).\n"
+        "Tout est remis à zéro — positions, historique, PNL.",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("📝 Paper Wallet", callback_data="menu_paper")],
