@@ -165,8 +165,8 @@ class ClobWsMonitor:
                     asset = item.get("asset_id") or item.get("asset") or "?"
                     price = item.get("price")
                     size = item.get("size")
-                    logger.info(
-                        f"CLOB trade event: asset={asset} price={price} size={size}"
+                    logger.debug(
+                        f"CLOB trade: asset={str(asset)[:16]}... price={price} size={size}"
                     )
                 else:
                     logger.debug(f"CLOB WS event: {event_type}")
