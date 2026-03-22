@@ -748,71 +748,45 @@ class PolymarketClient:
             {
                 "resolved": True,
                 "winning_token_id": "...",
-                "winning_outcome": "Yes" | "No",
-                "outcome_prices": {"Yes": 1.0, "No": 0.0},
+                "winning_outcome": "Up" | "Down" | "Yes" | "No",
+                "outcome_prices": {"Up": 1.0, "Down": 0.0},
             }
 
-        Detection logic:
-        - Fetch market from Gamma API by conditionId
-        - If `closed == true` and one outcomePrices is ~1.0 → resolved
+        Uses the CLOB API /markets/{condition_id} endpoint which returns
+        tokens[].winner directly — works for all markets including 5min.
         """
         try:
             http = await self._get_http()
-            resp = await http.get(
-                f"{GAMMA_HOST}/markets",
-                params={"condition_id": condition_id, "limit": 1},
-            )
+            resp = await http.get(f"{CLOB_HOST}/markets/{condition_id}")
             resp.raise_for_status()
-            data = resp.json()
+            market = resp.json()
 
-            if not data:
-                logger.debug(f"No market found for condition_id={condition_id[:12]}...")
+            if not market.get("closed", False):
                 return None
 
-            market = data[0]
-            is_closed = market.get("closed", False)
-            if not is_closed:
+            tokens = market.get("tokens", [])
+            if not tokens:
                 return None
 
-            # Parse outcome prices — e.g. "0.99,0.01" or "1,0"
-            outcome_prices_str = market.get("outcomePrices", "")
-            outcomes_str = market.get("outcomes", "")
-            clob_token_ids_str = market.get("clobTokenIds", "")
+            # Find the winner token (winner == True)
+            winning_token = None
+            outcome_prices = {}
+            for t in tokens:
+                outcome = t.get("outcome", "")
+                price = float(t.get("price", 0))
+                outcome_prices[outcome] = price
+                if t.get("winner"):
+                    winning_token = t
 
-            if not outcome_prices_str or not outcomes_str:
+            if not winning_token:
+                # Closed but no winner declared yet
                 return None
-
-            try:
-                prices = [float(p.strip()) for p in outcome_prices_str.split(",")]
-                outcomes = [o.strip().strip('"') for o in outcomes_str.split(",")]
-                token_ids = [t.strip() for t in clob_token_ids_str.split(",")]
-            except (ValueError, AttributeError):
-                logger.warning(
-                    f"Cannot parse outcomes for condition_id={condition_id[:12]}: "
-                    f"prices={outcome_prices_str}, outcomes={outcomes_str}"
-                )
-                return None
-
-            # Find the winner: price >= 0.95 means resolved to that outcome
-            winner_idx = None
-            for i, price in enumerate(prices):
-                if price >= 0.95:
-                    winner_idx = i
-                    break
-
-            if winner_idx is None:
-                # Closed but no clear winner (might be voided or not fully settled)
-                return None
-
-            outcome_prices_dict = {}
-            for i, outcome in enumerate(outcomes):
-                outcome_prices_dict[outcome] = prices[i] if i < len(prices) else 0.0
 
             result = {
                 "resolved": True,
-                "winning_outcome": outcomes[winner_idx] if winner_idx < len(outcomes) else "Unknown",
-                "winning_token_id": token_ids[winner_idx] if winner_idx < len(token_ids) else "",
-                "outcome_prices": outcome_prices_dict,
+                "winning_outcome": winning_token.get("outcome", "Unknown"),
+                "winning_token_id": winning_token.get("token_id", ""),
+                "outcome_prices": outcome_prices,
             }
             logger.info(
                 f"Market {condition_id[:12]}... resolved → "

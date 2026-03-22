@@ -46,12 +46,20 @@ async def settle_trades(bot=None) -> None:
 
     try:
         async with async_session() as session:
-            # Find ALL unsettled trades (paper + live)
+            # Find unsettled trades + wrongly settled (old fallback bug)
+            from sqlalchemy import or_
             result = await session.execute(
                 select(Trade).where(
-                    Trade.is_settled == False,  # noqa: E712
                     Trade.status == TradeStatus.FILLED,
                     Trade.side == TradeSide.BUY,
+                    or_(
+                        Trade.is_settled == False,  # noqa: E712
+                        # Re-check: old buggy fallback marked all as "No"/LOSS
+                        # Re-verify these against CLOB API for correct results
+                        (Trade.is_settled == True) &  # noqa: E712
+                        (Trade.market_outcome == "No") &
+                        (Trade.settlement_pnl != None),  # noqa: E711
+                    ),
                 )
             )
             unsettled = list(result.scalars().all())
@@ -107,15 +115,31 @@ async def settle_trades(bot=None) -> None:
                         payout = 0.0
                         pnl = -invested
 
+                    # If re-settling a wrongly settled trade, correct paper balance
+                    old_pnl = trade.settlement_pnl if trade.is_settled else None
+                    was_already_settled = trade.is_settled
+
                     trade.is_settled = True
                     trade.settlement_pnl = pnl
                     trade.market_outcome = winning_outcome
 
-                    # Credit payout to paper balance
+                    # Credit/correct paper balance
                     if trade.is_paper:
                         user = await session.get(User, trade.user_id)
                         if user:
-                            user.paper_balance = (user.paper_balance or 0) + payout
+                            if was_already_settled and old_pnl is not None:
+                                # Undo old wrong settlement, apply correct one
+                                old_invested = trade.net_amount_usdc
+                                old_won = old_pnl > -old_invested + 0.01
+                                old_payout = old_invested + old_pnl if old_won else 0.0
+                                # Remove old payout, add new one
+                                user.paper_balance = (user.paper_balance or 0) - old_payout + payout
+                                logger.info(
+                                    f"Re-settled paper trade {trade.trade_id}: "
+                                    f"old_pnl={old_pnl:+.2f} → new_pnl={pnl:+.2f}"
+                                )
+                            else:
+                                user.paper_balance = (user.paper_balance or 0) + payout
 
                     # Auto-redeem on-chain for live winning trades
                     if not trade.is_paper and won and payout > 0:
