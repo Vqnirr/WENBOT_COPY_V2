@@ -46,19 +46,22 @@ async def settle_trades(bot=None) -> None:
 
     try:
         async with async_session() as session:
-            # Find unsettled trades + wrongly settled (old fallback bug)
+            # Find unsettled trades + wrongly settled (recent, last 48h)
             from sqlalchemy import or_
+            from datetime import timedelta
+            cutoff = datetime.utcnow() - timedelta(hours=48)
             result = await session.execute(
                 select(Trade).where(
                     Trade.status == TradeStatus.FILLED,
                     Trade.side == TradeSide.BUY,
                     or_(
                         Trade.is_settled == False,  # noqa: E712
-                        # Re-check: old buggy fallback marked all as "No"/LOSS
-                        # Re-verify these against CLOB API for correct results
+                        # Re-check recent trades settled as total loss
+                        # Old buggy fallback marked everything as LOSS
                         (Trade.is_settled == True) &  # noqa: E712
-                        (Trade.market_outcome == "No") &
-                        (Trade.settlement_pnl != None),  # noqa: E711
+                        (Trade.settlement_pnl != None) &  # noqa: E711
+                        (Trade.settlement_pnl < -0.01) &
+                        (Trade.created_at >= cutoff),
                     ),
                 )
             )
@@ -72,9 +75,11 @@ async def settle_trades(bot=None) -> None:
             for trade in unsettled:
                 by_market.setdefault(trade.market_id, []).append(trade)
 
+            re_check = [t for t in unsettled if t.is_settled]
+            new_check = [t for t in unsettled if not t.is_settled]
             logger.info(
-                f"Checking {len(by_market)} market(s) for "
-                f"{len(unsettled)} unsettled trade(s)"
+                f"Settlement: {len(new_check)} new + {len(re_check)} re-check "
+                f"across {len(by_market)} market(s)"
             )
 
             settled_count = 0
