@@ -228,44 +228,75 @@ async def _enrich_menu_text(session, user, text: str) -> str:
         except Exception as e:
             logger.debug(f"Last trades for menu failed: {e}")
 
-        # ── 4. Redeem / Claim info ──
+        # ── 4. Claim / Settlement info ──
         try:
-            pending_result = await session.execute(
+            # Unsettled positions (awaiting market resolution)
+            unsettled_result = await session.execute(
                 select(Trade).where(
                     Trade.user_id == user.id,
-                    Trade.is_settled == True,  # noqa: E712
-                    Trade.is_redeemed == False,  # noqa: E712
-                    Trade.is_paper == False,  # noqa: E712
-                    Trade.settlement_pnl > 0,
+                    Trade.is_settled == False,  # noqa: E712
+                    Trade.status == TradeStatus.FILLED,
+                    Trade.side == TradeSide.BUY,
                 )
             )
-            pending_redeems = list(pending_result.scalars().all())
-            if pending_redeems:
-                pending_total = sum(
+            unsettled_trades = list(unsettled_result.scalars().all())
+            if unsettled_trades:
+                claim_invested = sum(t.net_amount_usdc for t in unsettled_trades)
+                claim_shares = sum(
                     (t.shares or (t.net_amount_usdc / t.price if t.price > 0 else 0))
-                    for t in pending_redeems
+                    for t in unsettled_trades
                 )
+                mode = "📝" if user.paper_trading else "💰"
                 extra_lines.append(
-                    f"\n⏳ **{len(pending_redeems)} position(s) à récupérer**\n"
-                    f"   💵 ~{pending_total:.2f} USDC en attente de redeem"
+                    f"\n💎 **{len(unsettled_trades)} position(s) à claim** {mode}\n"
+                    f"   Misé : {claim_invested:.2f} USDC  •  "
+                    f"Potentiel max : ~{claim_shares:.2f} USDC"
                 )
 
+            # Recently settled (24h)
             cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-            redeemed_result = await session.execute(
-                select(func.count(Trade.id), func.sum(Trade.settlement_pnl)).where(
+            settled_24h = await session.execute(
+                select(
+                    func.count(Trade.id),
+                    func.sum(Trade.settlement_pnl),
+                ).where(
                     Trade.user_id == user.id,
-                    Trade.is_redeemed == True,  # noqa: E712
-                    Trade.is_paper == False,  # noqa: E712
-                    Trade.executed_at >= cutoff,
+                    Trade.is_settled == True,  # noqa: E712
+                    Trade.created_at >= cutoff,
                 )
             )
-            row = redeemed_result.one_or_none()
+            row = settled_24h.one_or_none()
             if row and row[0] and row[0] > 0:
+                settled_pnl = row[1] or 0.0
+                pnl_e = "📈" if settled_pnl >= 0 else "📉"
                 extra_lines.append(
-                    f"✅ **{row[0]} position(s) récupérée(s)** (24h)\n"
-                    f"   💰 PNL : {row[1]:+,.2f} USDC"
+                    f"✅ **{row[0]} trade(s) résolu(s)** (24h)\n"
+                    f"   {pnl_e} PNL : {settled_pnl:+,.2f} USDC"
                 )
 
+            # Live mode: pending on-chain redeems
+            if not user.paper_trading:
+                pending_result = await session.execute(
+                    select(Trade).where(
+                        Trade.user_id == user.id,
+                        Trade.is_settled == True,  # noqa: E712
+                        Trade.is_redeemed == False,  # noqa: E712
+                        Trade.is_paper == False,  # noqa: E712
+                        Trade.settlement_pnl > 0,
+                    )
+                )
+                pending_redeems = list(pending_result.scalars().all())
+                if pending_redeems:
+                    pending_total = sum(
+                        (t.shares or (t.net_amount_usdc / t.price if t.price > 0 else 0))
+                        for t in pending_redeems
+                    )
+                    extra_lines.append(
+                        f"\n⏳ **{len(pending_redeems)} redeem(s) en attente**\n"
+                        f"   💵 ~{pending_total:.2f} USDC à récupérer on-chain"
+                    )
+
+            # Polymarket on-chain positions (live mode only)
             if user.wallet_address:
                 from bot.services.polymarket import polymarket_client
                 try:
@@ -296,7 +327,7 @@ async def _enrich_menu_text(session, user, text: str) -> str:
                     logger.debug(f"Failed to check positions: {e}")
 
         except Exception as e:
-            logger.debug(f"Failed to add redeem info to menu: {e}")
+            logger.debug(f"Failed to add claim info to menu: {e}")
 
         if extra_lines:
             text += "\n" + "\n".join(extra_lines) + "\n"
@@ -1757,19 +1788,29 @@ async def menu_paper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     # ── Expired / awaiting resolution ──
     if expired_trades:
+        # Estimate claimable: shares × $1 if won (best case)
+        total_claim_estimate = sum(
+            (t.shares or (t.net_amount_usdc / t.price if t.price > 0 else 0))
+            for t in expired_trades
+        )
+        total_expired_invested = sum(t.net_amount_usdc for t in expired_trades)
         lines.append(
-            f"\n⏳ **Marches expires** ({len(expired_trades)}) — "
-            f"en attente de resolution"
+            f"\n💎 **{len(expired_trades)} position(s) à claim** — "
+            f"en attente de résolution\n"
+            f"   💰 Misé : {total_expired_invested:.2f} USDC"
+            f"  •  🎯 Potentiel : ~{total_claim_estimate:.2f} USDC"
         )
         for t in expired_trades[:10]:
             q = t.market_question or t.market_id
             if len(q) > 35:
                 q = q[:32] + "..."
             invested = t.net_amount_usdc
+            shares = t.shares or (invested / t.price if t.price > 0 else 0)
             time_str = t.created_at.strftime("%d/%m %H:%M") if t.created_at else "?"
             lines.append(
                 f"\n   ⏳ **{q}**\n"
-                f"   {time_str} | Mise : {invested:.2f} USDC | Entry: {t.price:.2f}"
+                f"   {time_str} | Mise : {invested:.2f} USDC | "
+                f"Shares : {shares:.1f} | Entry: {t.price:.2f}"
             )
         if len(expired_trades) > 10:
             lines.append(f"   _… +{len(expired_trades) - 10} autres_")
