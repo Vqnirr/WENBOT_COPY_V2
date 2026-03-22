@@ -405,7 +405,6 @@ async def main() -> None:
         await monitor.stop()
         if blockchain_listener:
             await blockchain_listener.stop()
-        from bot.services.polymarket import polymarket_client
         await polymarket_client.close()
         await app.updater.stop()
         await app.stop()
