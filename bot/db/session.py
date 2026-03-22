@@ -32,18 +32,24 @@ async_session = async_sessionmaker(
 async def _safe_add_column(conn, stmt: str) -> None:
     """Execute an ALTER TABLE ADD COLUMN, ignoring 'duplicate column' errors.
 
-    PostgreSQL supports ``IF NOT EXISTS`` natively.
-    Older SQLite (< 3.35) does not — we catch the duplicate-column error instead.
+    Uses a SAVEPOINT so that a failure on one ALTER TABLE does not abort
+    the entire PostgreSQL transaction (which would cause all subsequent
+    statements to fail with InFailedSQLTransactionError).
     """
     try:
+        # Create a nested transaction (SAVEPOINT) so failures are isolated
+        await conn.execute(text("SAVEPOINT _migrate"))
         await conn.execute(text(stmt))
+        await conn.execute(text("RELEASE SAVEPOINT _migrate"))
     except Exception as exc:
         err = str(exc).lower()
         # SQLite: "duplicate column name: xxx"
         # PostgreSQL: 'column "xxx" of relation "yyy" already exists'
         if "duplicate column" in err or "already exists" in err:
+            await conn.execute(text("ROLLBACK TO SAVEPOINT _migrate"))
             logger.debug("Column already exists, skipping: %s", stmt[:80])
         else:
+            await conn.execute(text("ROLLBACK TO SAVEPOINT _migrate"))
             raise
 
 
