@@ -74,6 +74,9 @@ class Trade(Base):
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     executed_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
 
+    # Detection source (L1 clob_ws, L2 blockchain, L3 poll, L4 activity)
+    detection_source: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+
     # Paper trading
     is_paper: Mapped[bool] = mapped_column(default=False)
     is_settled: Mapped[bool] = mapped_column(default=False)

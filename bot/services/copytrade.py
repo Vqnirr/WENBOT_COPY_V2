@@ -360,6 +360,7 @@ class CopyTradeEngine:
                                 status=TradeStatus.FAILED,
                                 error_message=order_result.error,
                                 is_paper=is_paper,
+                                detection_source=signal.detection_source,
                             )
                             session.add(trade)
                             await session.commit()
@@ -379,6 +380,7 @@ class CopyTradeEngine:
                             status=TradeStatus.FAILED,
                             error_message=str(e),
                             is_paper=is_paper,
+                            detection_source=signal.detection_source,
                         )
                         session.add(trade)
                         await session.commit()
@@ -433,6 +435,7 @@ class CopyTradeEngine:
                                 shares=shares,
                                 tx_hash=order_id,
                                 is_paper=is_paper,
+                                detection_source=signal.detection_source,
                                 execution_time_ms=int(elapsed * 1000),
                                 executed_at=datetime.utcnow(),
                             )

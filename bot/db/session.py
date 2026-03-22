@@ -78,6 +78,7 @@ async def init_db() -> None:
             "ALTER TABLE trades ADD COLUMN settlement_pnl FLOAT",
             "ALTER TABLE trades ADD COLUMN market_outcome VARCHAR(64)",
             "ALTER TABLE user_settings ADD COLUMN gas_mode VARCHAR(10) DEFAULT 'fast'",
+            "ALTER TABLE trades ADD COLUMN detection_source VARCHAR(32)",
         ]
         for stmt in migrations:
             await _safe_add_column(conn, stmt)
