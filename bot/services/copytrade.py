@@ -558,13 +558,8 @@ class CopyTradeEngine:
             if trader_excluded:
                 has_per_trader_filter = True
 
-        needs_market_meta = bool(
-            has_global_cat_filter
-            or has_per_trader_filter
-            or user_settings.max_expiry_days
-        )
-        if not needs_market_meta:
-            return True
+        # Always fetch market metadata to check if market is still active
+        needs_market_meta = True
 
         market = await polymarket_client.get_market_by_condition_id(signal.market_id)
         if not market:
@@ -573,6 +568,32 @@ class CopyTradeEngine:
                 "skipping category/expiry filters."
             )
             return True
+
+        # CRITICAL: Reject markets that have already ended
+        if market.end_date:
+            try:
+                end_str = market.end_date
+                if end_str.endswith("Z"):
+                    end_str = end_str[:-1] + "+00:00"
+                end_dt = datetime.fromisoformat(end_str)
+                if end_dt.tzinfo is None:
+                    end_dt = end_dt.replace(tzinfo=timezone.utc)
+                now = datetime.now(timezone.utc)
+                if end_dt <= now:
+                    logger.warning(
+                        f"⛔ Trade blocked: market already ended "
+                        f"({market.end_date}) — {signal.market_question[:50]}"
+                    )
+                    return False
+            except Exception as e:
+                logger.debug(f"Could not parse end_date for expiry check: {e}")
+
+        # Reject inactive markets
+        if not market.active:
+            logger.warning(
+                f"⛔ Trade blocked: market inactive — {signal.market_question[:50]}"
+            )
+            return False
 
         # Global category filter (whitelist)
         if has_global_cat_filter:

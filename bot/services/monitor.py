@@ -170,7 +170,23 @@ class MultiMasterMonitor:
         removed = current_set - active_set
 
         for wallet in added:
-            self._wallet_states[wallet] = WalletState()
+            # Initialize with current timestamp so we only detect NEW trades
+            # (not historical ones that happened before we started watching)
+            state = WalletState(last_activity_ts=int(time.time()))
+            # Try to get the actual latest activity timestamp
+            try:
+                activities = await polymarket_client.get_activity_by_address(
+                    wallet, limit=1
+                )
+                if activities:
+                    state.last_activity_ts = activities[0].timestamp
+                    logger.info(
+                        f"New wallet {wallet[:10]}...: synced last_activity_ts="
+                        f"{state.last_activity_ts}"
+                    )
+            except Exception as e:
+                logger.debug(f"Could not init activity ts for {wallet[:10]}...: {e}")
+            self._wallet_states[wallet] = state
             self._wallet_locks[wallet] = asyncio.Lock()
 
         for wallet in removed:
@@ -344,8 +360,10 @@ class MultiMasterMonitor:
                 await asyncio.sleep(3)
 
     async def _init_activity_timestamps(self) -> None:
-        """Initialize last_activity_ts for all wallets from recent activity."""
+        """Initialize last_activity_ts for wallets that don't have one yet."""
         for wallet, state in self._wallet_states.items():
+            if state.last_activity_ts > 0:
+                continue  # Already initialized (e.g., by refresh_watched_wallets)
             try:
                 activities = await polymarket_client.get_activity_by_address(
                     wallet, limit=1
