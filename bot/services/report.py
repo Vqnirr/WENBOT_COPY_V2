@@ -781,8 +781,15 @@ async def build_recap_report_data(
                 elif t.settlement_pnl < 0:
                     losses += 1
 
-        # Unrealized = open positions PNL
-        unrealized = sum(p.pnl_usdc for p in open_positions)
+        # Unrealized PNL: only for positions opened within this timeframe
+        tf_open_buys = [t for t in buys if not t.is_settled]
+        unrealized = 0.0
+        for t in tf_open_buys:
+            invested = t.net_amount_usdc
+            shares = t.shares or (invested / t.price if t.price > 0 else 0)
+            cur_price = current_prices.get(t.token_id, 0)
+            if cur_price > 0:
+                unrealized += (shares * cur_price) - invested
 
         tf_stats_list.append(TimeframeStats(
             label=label,

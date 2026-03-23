@@ -518,19 +518,16 @@ async def menu_positions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
 
         from bot.models.trade import Trade, TradeStatus, TradeSide
-        # BUY trades that are FILLED — split open vs settled
+        # BUY trades that are FILLED and NOT settled (truly open positions only)
         result = await session.execute(
             select(Trade).where(
                 Trade.user_id == user.id,
                 Trade.status == TradeStatus.FILLED,
                 Trade.side == TradeSide.BUY,
+                Trade.is_settled == False,  # noqa: E712
             ).order_by(Trade.created_at.desc()).limit(30)
         )
-        all_trades = list(result.scalars().all())
-        # Show open (unsettled) first, then recently settled
-        open_trades = [t for t in all_trades if not t.is_settled]
-        settled_recent = [t for t in all_trades if t.is_settled][:5]
-        trades = open_trades + settled_recent
+        trades = list(result.scalars().all())
 
     if not trades:
         text = (
@@ -538,9 +535,11 @@ async def menu_positions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             "━━━━━━━━━━━━━━━━━━━━\n"
             "_Positions = paris achetés et toujours ouverts_\n"
             "_sur Polymarket (pas encore vendus/résolus)._\n\n"
-            "Aucune position ouverte."
+            "Aucune position ouverte.\n\n"
+            "💡 _Les marchés résolus se trouvent dans 📜 Historique._"
         )
         keyboard = [
+            [InlineKeyboardButton("📜 Historique", callback_data="menu_history")],
             [InlineKeyboardButton("🔄 Rafraîchir", callback_data="menu_positions")],
             [InlineKeyboardButton("🏠 Menu principal", callback_data="menu_back")],
         ]
@@ -601,33 +600,19 @@ async def menu_positions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         invested = t.net_amount_usdc
         shares = t.shares if t.shares else (invested / entry_price if entry_price > 0 else 0)
 
-        if t.is_settled and t.settlement_pnl is not None:
-            # Settled — show final result
-            pnl_usdc = t.settlement_pnl
-            won = pnl_usdc >= 0
-            payout = invested + pnl_usdc
-            total_invested += invested
-            total_current += payout
-            result_str = "GAGNÉ ✅" if won else "PERDU ❌"
-            outcome = t.market_outcome or "?"
-            pnl_str = (
-                f"🏆 {result_str} ({outcome}) • "
-                f"P&L: {pnl_usdc:+.2f} USDC"
-            )
-        else:
-            # Open position — fetch live price
-            cur_price = current_prices.get(t.token_id, 0)
-            current_value = shares * cur_price if cur_price > 0 else 0
-            pnl_usdc = current_value - invested
-            pnl_pct = (pnl_usdc / invested * 100) if invested > 0 else 0
-            total_invested += invested
-            total_current += current_value if cur_price > 0 else invested
+        # Open position — fetch live price
+        cur_price = current_prices.get(t.token_id, 0)
+        current_value = shares * cur_price if cur_price > 0 else 0
+        pnl_usdc = current_value - invested
+        pnl_pct = (pnl_usdc / invested * 100) if invested > 0 else 0
+        total_invested += invested
+        total_current += current_value if cur_price > 0 else invested
 
-            if cur_price > 0:
-                pnl_emoji = "📈" if pnl_usdc >= 0 else "📉"
-                pnl_str = f"{pnl_emoji} {pnl_usdc:+.2f} USDC ({pnl_pct:+.1f}%) • now: {cur_price:.2f}"
-            else:
-                pnl_str = f"⏳ En attente de résolution"
+        if cur_price > 0:
+            pnl_emoji = "📈" if pnl_usdc >= 0 else "📉"
+            pnl_str = f"{pnl_emoji} {pnl_usdc:+.2f} USDC ({pnl_pct:+.1f}%) • now: {cur_price:.2f}"
+        else:
+            pnl_str = f"⏳ En attente de résolution"
 
         lines.append(
             f"{'🟢' if t.side.value == 'buy' else '🔴'} **{q}**{paper}\n"
@@ -648,18 +633,13 @@ async def menu_positions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     text = "\n".join(lines)
 
-    # Show claim button if there are unsettled trades
-    has_unsettled = any(not t.is_settled for t in trades)
-
-    keyboard = []
-    if has_unsettled:
-        keyboard.append([
-            InlineKeyboardButton("💰 Claim résultats", callback_data="claim_positions"),
-        ])
-    keyboard.extend([
+    # All trades shown here are unsettled (open), so always show claim button
+    keyboard = [
+        [InlineKeyboardButton("💰 Claim résultats", callback_data="claim_positions")],
+        [InlineKeyboardButton("📜 Historique", callback_data="menu_history")],
         [InlineKeyboardButton("🔄 Rafraîchir", callback_data="menu_positions")],
         [InlineKeyboardButton("🏠 Menu principal", callback_data="menu_back")],
-    ])
+    ]
     await _safe_edit(query, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
@@ -686,37 +666,97 @@ async def menu_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if not user:
             return
 
-        from bot.models.trade import Trade, TradeStatus
-        result = await session.execute(
-            select(Trade).where(Trade.user_id == user.id)
-            .order_by(Trade.created_at.desc()).limit(15)
-        )
-        trades = result.scalars().all()
+        from bot.models.trade import Trade, TradeStatus, TradeSide
 
-    if not trades:
+        # Settled (resolved) trades first — these are the "closed" positions
+        settled_result = await session.execute(
+            select(Trade).where(
+                Trade.user_id == user.id,
+                Trade.status == TradeStatus.FILLED,
+                Trade.side == TradeSide.BUY,
+                Trade.is_settled == True,  # noqa: E712
+            ).order_by(Trade.created_at.desc()).limit(15)
+        )
+        settled_trades = list(settled_result.scalars().all())
+
+        # All other trades (sells, failed, cancelled, etc.)
+        other_result = await session.execute(
+            select(Trade).where(
+                Trade.user_id == user.id,
+                ~(
+                    (Trade.status == TradeStatus.FILLED)
+                    & (Trade.side == TradeSide.BUY)
+                    & (Trade.is_settled == True)  # noqa: E712
+                ),
+            ).order_by(Trade.created_at.desc()).limit(10)
+        )
+        other_trades = list(other_result.scalars().all())
+
+    if not settled_trades and not other_trades:
         text = (
             "📜 **HISTORIQUE**\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "_Historique = tous les trades passés (achats,_\n"
-            "_ventes, réussis, échoués, annulés)._\n\n"
+            "_Historique = marchés résolus et trades passés._\n\n"
             "Aucun trade enregistré."
         )
     else:
-        status_emoji = {"filled": "✅", "failed": "❌", "cancelled": "🚫", "pending": "🟡", "executing": "🔄"}
         lines = [
             "📜 **HISTORIQUE**\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "_Historique = tous les trades passés (achats,_\n"
-            "_ventes, réussis, échoués, annulés)._\n"
         ]
-        for t in trades:
-            emoji = status_emoji.get(t.status.value, "❓")
-            q = t.market_question or t.market_id
-            if len(q) > 35:
-                q = q[:32] + "..."
-            date_str = t.created_at.strftime("%d/%m %H:%M") if t.created_at else "?"
-            paper = " 📝" if t.is_paper else ""
-            lines.append(f"{emoji} {date_str} | {t.net_amount_usdc:.2f} USDC{paper}\n   {q}\n")
+
+        # Section 1: Settled/resolved positions with PNL
+        if settled_trades:
+            total_pnl = sum(t.settlement_pnl or 0 for t in settled_trades)
+            wins = sum(1 for t in settled_trades if (t.settlement_pnl or 0) > 0)
+            losses = len(settled_trades) - wins
+            pnl_emoji = "📈" if total_pnl >= 0 else "📉"
+
+            lines.append(
+                f"**MARCHÉS RÉSOLUS** ({len(settled_trades)})\n"
+                f"{pnl_emoji} PNL total : **{total_pnl:+.2f} USDC** "
+                f"({wins}W / {losses}L)\n"
+            )
+
+            for t in settled_trades:
+                q = t.market_question or t.market_id
+                if len(q) > 40:
+                    q = q[:37] + "..."
+                date_str = t.created_at.strftime("%d/%m %H:%M") if t.created_at else "?"
+                paper = " 📝" if t.is_paper else ""
+                pnl = t.settlement_pnl or 0
+                outcome = t.market_outcome or "?"
+                won = pnl >= 0
+                result_icon = "🟢" if won else "🔴"
+                result_text = "GAGNÉ" if won else "PERDU"
+
+                lines.append(
+                    f"{result_icon} **{q}**{paper}\n"
+                    f"   🕐 {date_str} | Mise: {t.net_amount_usdc:.2f} USDC\n"
+                    f"   🏆 {result_text} ({outcome}) | P&L: **{pnl:+.2f} USDC**\n"
+                )
+
+        # Section 2: Other trades (sells, failed, etc.)
+        if other_trades:
+            status_emoji = {
+                "filled": "✅", "failed": "❌", "cancelled": "🚫",
+                "pending": "🟡", "executing": "🔄",
+            }
+            if settled_trades:
+                lines.append("━━━━━━━━━━━━━━━━━━━━\n**AUTRES TRADES**\n")
+
+            for t in other_trades:
+                emoji = status_emoji.get(t.status.value, "❓")
+                q = t.market_question or t.market_id
+                if len(q) > 35:
+                    q = q[:32] + "..."
+                date_str = t.created_at.strftime("%d/%m %H:%M") if t.created_at else "?"
+                paper = " 📝" if t.is_paper else ""
+                lines.append(
+                    f"{emoji} {date_str} | {t.net_amount_usdc:.2f} USDC{paper}\n"
+                    f"   {q}\n"
+                )
+
         text = "\n".join(lines)
 
     keyboard = [[InlineKeyboardButton("🏠 Menu principal", callback_data="menu_back")]]

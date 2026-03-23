@@ -341,10 +341,10 @@ class PolymarketClient:
                 "user": wallet_address.lower(),
                 "limit": page_size,
                 "type": "TRADE",
-                "start": start,
+                "start": start * 1000,  # API expects milliseconds
             }
             if end_cursor:
-                params["end"] = end_cursor
+                params["end"] = end_cursor * 1000  # API expects milliseconds
 
             try:
                 http = await self._get_http()
